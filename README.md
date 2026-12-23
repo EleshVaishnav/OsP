@@ -1,0 +1,27 @@
+# OsP (Working Name)
+
+> *"A Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations—not a Palantir clone, query engine, or read-side inference boundary."*
+
+**Status:** Pre-code specification & RFC stage. Zero implementation code written by design until the [7-day RFC](docs/rfc/0001-operational-ontology-hardening-rfc.md) concludes and all three paper conformance stress tests pass review.
+
+## Three Unresolvable Trade-Offs (Read First)
+
+1. **Liveness vs. safety under `UNKNOWN_OUTCOME`:** Indefinite write fences stall hot entities; auto-expiring them risks duplicate side effects; external edits bypassing the sidecar break the fence entirely.
+2. **Single-effect honesty vs. multi-system workflows:** Capping actions at one external mutation pushes cross-system sagas out to humans or external orchestrators (e.g., Windmill).
+3. **Code vs. real-world entropy:** Software invariants cannot solve read-side aggregation inference (`arXiv:2605.05440`), untrusted free text living inside ERP columns (`arXiv:2601.11893`), or replace Forward Deployed Engineers, domain stewardship, and task-based "time-to-answer" evaluation.
+
+## Contents
+
+| Path | Purpose |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 6-layer architecture, Action Ledger state machine, invariants `I1`–`I8`, non-goals, and collapsed Day-1 layout |
+| [`SECURITY.md`](SECURITY.md) | Threat model, fail-closed guarantees, taint-gate boundary, and explicit security non-goals |
+| [`docs/adr/`](docs/adr/) | Locked Architecture Decision Records (`0001`–`0004`) |
+| [`docs/rfc/0001-operational-ontology-hardening-rfc.md`](docs/rfc/0001-operational-ontology-hardening-rfc.md) | Ready-to-post 7-day RFC draft for `gura105/operational-ontology` |
+| [`conformance/crash-matrix/`](conformance/crash-matrix/kill-process-and-revocation-matrix.md) | Stress Test #1: Kill-Process & Revocation Race Matrix (`I1`, `I2`, `I5`) |
+| [`conformance/auth-leak-oracle/`](conformance/auth-leak-oracle/existence-oracle-and-taint-audit.md) | Stress Test #2: Pre-Pagination Existence-Oracle & Free-Text Taint Audit (`I4`, `I6`) |
+| [`conformance/code-to-ir-audit/`](conformance/code-to-ir-audit/ten-action-loss-audit.md) | Stress Test #3: 10-Action Code-to-IR Loss Audit (`I7`, `I8`) |
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
