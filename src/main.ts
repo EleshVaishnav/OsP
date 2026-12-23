@@ -112,6 +112,37 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
     const segments = url.pathname.split('/').filter(Boolean);
 
     try {
+      // Static Operator Console UI (strict CSP, zero inline scripts/styles).
+      if (method === 'GET' && (url.pathname === '/ui' || url.pathname === '/ui/')) {
+        const html = await fs.readFile(path.resolve(process.cwd(), 'ui/index.html'));
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy':
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(html);
+        return;
+      }
+      if (method === 'GET' && url.pathname === '/ui/app.js') {
+        const js = await fs.readFile(path.resolve(process.cwd(), 'ui/app.js'));
+        res.writeHead(200, {
+          'content-type': 'application/javascript; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(js);
+        return;
+      }
+      if (method === 'GET' && url.pathname === '/ui/styles.css') {
+        const css = await fs.readFile(path.resolve(process.cwd(), 'ui/styles.css'));
+        res.writeHead(200, {
+          'content-type': 'text/css; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(css);
+        return;
+      }
+
       // Health check (only unauthenticated endpoint).
       if (method === 'GET' && url.pathname === '/health') {
         const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;
@@ -310,6 +341,14 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
       if (method === 'GET' && url.pathname === '/api/v1/audit') {
         const limit = Number(url.searchParams.get('limit') ?? '50');
         const items = await ctx.ledger.listVisibleAudit(token, limit);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // GET /api/v1/staging
+      if (method === 'GET' && url.pathname === '/api/v1/staging') {
+        const limit = Number(url.searchParams.get('limit') ?? '50');
+        const items = await ctx.staging.listVisibleUnpromoted(token, limit);
         sendJson(res, 200, { ok: true, value: items });
         return;
       }

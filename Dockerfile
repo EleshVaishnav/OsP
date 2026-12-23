@@ -15,6 +15,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
 COPY migrations ./migrations
+COPY ui ./ui
 USER node
 EXPOSE 8080
 CMD ["node", "dist/src/main.js", "--role=server"]

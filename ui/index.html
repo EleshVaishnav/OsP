@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Visra — Operator Console</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" aria-hidden="true"></span>
+      <span>VISRA</span>
+      <span class="tag">Operator Console</span>
+    </div>
+    <div class="auth-bar">
+      <input
+        id="token-input"
+        type="password"
+        placeholder="Paste signed Visra Bearer token"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <button id="connect-btn" class="btn primary" type="button">Connect</button>
+      <button id="disconnect-btn" class="btn ghost hidden" type="button">Clear Token</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="status-banner" class="banner hidden" role="status"></div>
+
+    <section id="auth-empty" class="empty-card">
+      <h1>Fail-Closed Operator Console</h1>
+      <p>
+        Paste a signed human operator token generated with
+        <code>npm run cli -- mint-token</code>. Tokens stay strictly in tab memory
+        and are never stored in cookies or localStorage.
+      </p>
+      <p class="hint">
+        Only records permitted by your token markings are returned.
+        Hidden or restricted entities are indistinguishable from absent ones.
+      </p>
+    </section>
+
+    <section id="console" class="hidden">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="approvals" role="tab" type="button">
+          Pending Approvals <span id="badge-approvals" class="count">0</span>
+        </button>
+        <button class="tab" data-tab="reconcile" role="tab" type="button">
+          Frozen Queue <span id="badge-reconcile" class="count">0</span>
+        </button>
+        <button class="tab" data-tab="staging" role="tab" type="button">
+          Draft Staging <span id="badge-staging" class="count">0</span>
+        </button>
+        <button class="tab" data-tab="audit" role="tab" type="button">
+          Audit Log
+        </button>
+        <button id="refresh-btn" class="btn ghost right" type="button">Refresh</button>
+      </nav>
+
+      <div id="panel-approvals" class="panel"></div>
+      <div id="panel-reconcile" class="panel hidden"></div>
+      <div id="panel-staging" class="panel hidden"></div>
+      <div id="panel-audit" class="panel hidden"></div>
+    </section>
+  </main>
+
+  <script src="/ui/app.js" defer></script>
+</body>
+</html>

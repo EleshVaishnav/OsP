@@ -389,6 +389,16 @@ test('Live HTTP server enforces fail-closed Bearer auth, masked 404, and bounded
     const health = await fetch(`${base}/health`);
     assert.equal(health.status, 200);
 
+    // Operator Console UI served with strict CSP (zero unsafe-inline).
+    const uiRes = await fetch(`${base}/ui`);
+    assert.equal(uiRes.status, 200);
+    const csp = uiRes.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /script-src 'self'/);
+    assert.ok(!csp.includes('unsafe-inline'));
+    assert.equal(uiRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await fetch(`${base}/ui/app.js`)).status, 200);
+    assert.equal((await fetch(`${base}/ui/styles.css`)).status, 200);
+
     const noAuth = await fetch(`${base}/api/v1/objects/Order/O-1`);
     assert.equal(noAuth.status, 401);
 

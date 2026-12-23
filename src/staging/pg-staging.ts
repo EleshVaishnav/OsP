@@ -173,6 +173,30 @@ export class PgStagingStore {
     return ok(mapRow(updated));
   }
 
+  /**
+   * Lists unpromoted staging candidates strictly filtered by visibility markings (I4 / I7).
+   */
+  public async listVisibleUnpromoted(
+    token: DelegatedToken | undefined,
+    limit = 50,
+  ): Promise<readonly StagingCandidate[]> {
+    if (!token) return [];
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const res = await this.readOnlyPool.query<StagingDbRow>(
+      `SELECT * FROM "visra_staging_candidates"
+       WHERE "promoted_entity_pk" IS NULL
+       ORDER BY "created_at" DESC
+       LIMIT $1`,
+      [safeLimit],
+    );
+    return res.rows
+      .filter((r) => {
+        const policy = this.policies.getPolicy(r.candidate_type, token);
+        return evaluatePredicateOnRow(policy, token, r.visibility_markings);
+      })
+      .map(mapRow);
+  }
+
   public validatePromotion(
     candidate: StagingCandidate,
     targetTypeDef: ObjectTypeDef,
