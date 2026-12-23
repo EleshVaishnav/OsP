@@ -1,4 +1,4 @@
-# OsP (Working Name)
+# Visra
 
 > *"A Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations—not a Palantir clone, query engine, or read-side inference boundary."*
 

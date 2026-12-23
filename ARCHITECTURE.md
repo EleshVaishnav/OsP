@@ -1,4 +1,4 @@
-# Architecture Specification (Working Name: OsP)
+# Architecture Specification — Visra
 
 > **Status:** Locked architecture-only baseline (zero code).  
 > **Positioning:** *"A Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations—not a Palantir clone, query engine, or read-side inference boundary."*
