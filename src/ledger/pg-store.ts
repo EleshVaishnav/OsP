@@ -141,13 +141,15 @@ export function asTxPool(pool: Pool): TxPoolLike {
 }
 
 export class PgRevocationLookup implements RevocationLookup {
-  private readonly pool: SqlClientLike;
-  constructor(pool: SqlClientLike) {
-    this.pool = pool;
+  private readonly readPool: SqlClientLike;
+  private readonly writePool: SqlClientLike | undefined;
+  constructor(readPool: SqlClientLike, writePool?: SqlClientLike) {
+    this.readPool = readPool;
+    this.writePool = writePool;
   }
 
   public async isRevoked(tokenId: string): Promise<boolean> {
-    const res = await this.pool.query(
+    const res = await this.readPool.query(
       'SELECT 1 FROM "visra_revoked_tokens" WHERE "token_id" = $1 LIMIT 1',
       [tokenId],
     );
@@ -155,7 +157,10 @@ export class PgRevocationLookup implements RevocationLookup {
   }
 
   public async revoke(tokenId: string, reason: string): Promise<void> {
-    await this.pool.query(
+    if (!this.writePool) {
+      throw new Error('PgRevocationLookup.revoke requires writePool (read-only pool cannot mutate)');
+    }
+    await this.writePool.query(
       `INSERT INTO "visra_revoked_tokens" ("token_id", "reason")
        VALUES ($1, $2)
        ON CONFLICT ("token_id") DO NOTHING`,
@@ -171,7 +176,7 @@ export class PgLedgerStore {
 
   constructor(deps: PgLedgerDeps) {
     this.deps = deps;
-    this.revocation = new PgRevocationLookup(deps.readOnlyPool);
+    this.revocation = new PgRevocationLookup(deps.readOnlyPool, deps.writePool);
     for (const [name, spec] of deps.adapters.entries()) {
       const checked = validateAdapterRegistration(spec);
       if (!checked.ok) {

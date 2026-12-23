@@ -611,7 +611,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
     }
     const { ctx, writePool, readOnlyPool } = createRuntimeFromEnv();
     try {
-      const revoker = new PgRevocationLookup(asTxPool(writePool));
+      const revoker = new PgRevocationLookup(readOnlyPool, asTxPool(writePool));
       await revoker.revoke(tokenId, reason);
       console.log(`Revoked token "${tokenId}" (${reason})`);
       void ctx;
