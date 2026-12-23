@@ -4,6 +4,14 @@
 
 **Status:** Active Day-1 standalone scaffold (TypeScript / Node 24+ + Postgres). All three paper conformance stress tests are complete under [`conformance/`](conformance/), and `src/` enforces invariants `I1`–`I8` with acyclic module boundaries. *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
+## Quickstart (No Postgres Needed)
+
+```bash
+npm install
+npm run demo    # Watch all 6 Visra safety rules run live in plain English
+npm test        # Boundary check + strict TypeScript build + 13/13 safety tests
+```
+
 ## Three Unresolvable Trade-Offs (Read First)
 
 1. **Liveness vs. safety under `UNKNOWN_OUTCOME`:** Indefinite write fences stall hot entities; auto-expiring them risks duplicate side effects; external edits bypassing the sidecar break the fence entirely.
