@@ -1,25 +1,378 @@
 /**
- * Visra single entrypoint (ADR-0004):
- *   node dist/main.js --role=server | mcp | reconciler | cli
+ * Visra production entrypoint (ADR-0004):
+ *   node dist/src/main.js --role=server | mcp | reconciler | cli
  *
- * Zero default secrets or admin/admin123 credentials (fails closed on startup).
+ * Fail-closed startup (zero default secrets/passwords), separate write & read-only Postgres pools,
+ * real HMAC-SHA256 token verification, pre-pagination SQL visibility pushdown, and bounded MCP stdio.
  */
 
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import path from 'node:path';
 import readline from 'node:readline';
+import pg from 'pg';
 import {
   err,
   type ActionTypeDef,
+  type JsonObject,
   type JsonValue,
   type ObjectTypeDef,
+  type RefusalCode,
 } from './contract/index.js';
-import type { DelegatedToken } from './policy/index.js';
-import { ActionLedger } from './ledger/index.js';
-import { buildBoundedSelectSql } from './query/index.js';
+import { evaluatePredicateOnRow, type DelegatedToken, type VisibilityPolicyRegistry } from './policy/index.js';
+import { assertStrongSigningKey, verifySignedToken } from './policy/token.js';
+import { buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
+import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
+import { PgStagingStore } from './staging/pg-staging.js';
 import { exportContractIr } from './export/index.js';
-import { InMemoryStagingStore } from './staging/index.js';
+import type { ExecutionEnvelope, HumanApprovalGrant } from './taint/index.js';
+
+const { Pool } = pg;
 
 type VisraRole = 'server' | 'mcp' | 'reconciler' | 'cli';
+
+const MAX_BODY_BYTES = 256 * 1024;
+
+export interface VisraServerContext {
+  readonly ledger: PgLedgerStore;
+  readonly staging: PgStagingStore;
+  readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
+  readonly actionTypes: ReadonlyMap<string, ActionTypeDef>;
+  readonly policies: VisibilityPolicyRegistry;
+  readonly signingKey: string;
+  readonly revocation: PgRevocationLookup;
+  readonly pingHealth?: () => Promise<boolean>;
+  readonly nowIso?: () => string;
+}
+
+function statusForRefusal(code: RefusalCode): number {
+  switch (code) {
+    case 'UNAUTHORIZED':
+    case 'TOKEN_EXPIRED':
+    case 'TOKEN_REVOKED':
+      return 401;
+    case 'FORBIDDEN':
+    case 'MISSING_POLICY':
+    case 'HUMAN_APPROVAL_REQUIRED':
+    case 'APPROVAL_PLAN_MISMATCH':
+      return 403;
+    case 'TARGET_NOT_FOUND':
+      return 404;
+    case 'ENTITY_WRITE_FENCED':
+      return 409;
+    default:
+      return 400;
+  }
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown> | undefined> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new Error('PAYLOAD_TOO_LARGE');
+    }
+    chunks.push(buf);
+  }
+  if (total === 0) return {};
+  const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return undefined;
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function extractBearer(req: http.IncomingMessage): string | undefined {
+  const header = req.headers['authorization'];
+  if (!header || !header.startsWith('Bearer ')) return undefined;
+  return header.slice('Bearer '.length).trim();
+}
+
+/**
+ * Reusable real HTTP handler (exported for live node:http integration tests).
+ */
+export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestListener {
+  const now = (): string => (ctx.nowIso ? ctx.nowIso() : new Date().toISOString());
+
+  return async (req, res) => {
+    const method = req.method ?? 'GET';
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const segments = url.pathname.split('/').filter(Boolean);
+
+    try {
+      // Health check (only unauthenticated endpoint).
+      if (method === 'GET' && url.pathname === '/health') {
+        const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;
+        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra' });
+        return;
+      }
+
+      // Every other endpoint requires a cryptographically verified, non-expired, non-revoked token.
+      const rawToken = extractBearer(req);
+      const verified = verifySignedToken(rawToken, ctx.signingKey, now());
+      if (!verified.ok) {
+        sendJson(res, statusForRefusal(verified.error.code), verified);
+        return;
+      }
+      if (await ctx.revocation.isRevoked(verified.value.tokenId)) {
+        sendJson(res, 401, err('TOKEN_REVOKED', `Token "${verified.value.tokenId}" has been revoked`));
+        return;
+      }
+      const token: DelegatedToken = verified.value;
+
+      // GET /api/v1/objects/:type/:pk
+      if (
+        method === 'GET' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'objects'
+      ) {
+        const entityType = decodeURIComponent(segments[3] ?? '');
+        const entityId = decodeURIComponent(segments[4] ?? '');
+        const found = await ctx.ledger.getVisibleObject(entityType, entityId, token);
+        if (!found) {
+          sendJson(res, 404, err('TARGET_NOT_FOUND', `Target "${entityType}:${entityId}" not found`));
+          return;
+        }
+        sendJson(res, 200, { ok: true, value: found });
+        return;
+      }
+
+      // POST /api/v1/objects/:type/search
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'objects' &&
+        segments[4] === 'search'
+      ) {
+        const entityType = decodeURIComponent(segments[3] ?? '');
+        const objectDef = ctx.objectTypes.get(entityType);
+        if (!objectDef) {
+          sendJson(res, 404, err('TARGET_NOT_FOUND', `Object type "${entityType}" not found`));
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const searchReq: BoundedSearchRequest = {
+          filters: Array.isArray(body['filters']) ? (body['filters'] as BoundedSearchRequest['filters']) : [],
+          ...(typeof body['limit'] === 'number' ? { limit: body['limit'] } : {}),
+          ...(typeof body['cursorPk'] === 'string' ? { cursorPk: body['cursorPk'] } : {}),
+          ...(typeof body['orderBy'] === 'string' ? { orderBy: body['orderBy'] } : {}),
+          ...(body['direction'] === 'asc' || body['direction'] === 'desc'
+            ? { direction: body['direction'] }
+            : {}),
+          includePendingLockHint: body['includePendingLockHint'] === true,
+        };
+        const policy = ctx.policies.getPolicy(entityType, token);
+        const built = buildBoundedSelectSql(objectDef, policy, token, searchReq);
+        if (!built.ok) {
+          sendJson(res, statusForRefusal(built.error.code), built);
+          return;
+        }
+        const rows = await ctx.ledger.runSafeReadQuery(built.value.sql, built.value.params);
+        const hasMore = rows.length > built.value.appliedLimit;
+        const page = hasMore ? rows.slice(0, built.value.appliedLimit) : rows;
+        const countRows = await ctx.ledger.runSafeReadQuery<{ total_count: string | number }>(
+          built.value.countSql,
+          built.value.countParams,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          value: {
+            items: page,
+            hasMore,
+            totalVisibleCount: Number(countRows[0]?.total_count ?? 0),
+          },
+        });
+        return;
+      }
+
+      // POST /api/v1/actions/:name/execute
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'actions' &&
+        segments[4] === 'execute'
+      ) {
+        const actionName = decodeURIComponent(segments[3] ?? '');
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const idempotencyKey = body['idempotencyKey'];
+        if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'idempotencyKey is required'));
+          return;
+        }
+        const params =
+          body['params'] && typeof body['params'] === 'object' && !Array.isArray(body['params'])
+            ? (body['params'] as Record<string, unknown>)
+            : {};
+        const envRaw = body['envelope'] as Partial<ExecutionEnvelope> | undefined;
+        // Fail-closed taint envelope default: if caller omits envelope, assume untrusted agent.
+        const envelope: ExecutionEnvelope = {
+          touchedUntrustedFreeText: envRaw?.touchedUntrustedFreeText ?? true,
+          touchedExternalDocs: envRaw?.touchedExternalDocs ?? false,
+          isAgentCaller: envRaw?.isAgentCaller ?? true,
+          taintSources: Array.isArray(envRaw?.taintSources)
+            ? envRaw.taintSources.filter((s): s is string => typeof s === 'string')
+            : ['unspecified_caller_envelope'],
+        };
+        const result = await ctx.ledger.execute({
+          actionName,
+          idempotencyKey,
+          params,
+          token,
+          envelope,
+          ...(body['humanApproval'] ? { humanApproval: body['humanApproval'] as HumanApprovalGrant } : {}),
+          ...(typeof body['expectedRemoteVersion'] === 'string'
+            ? { expectedRemoteVersion: body['expectedRemoteVersion'] }
+            : {}),
+          ...(body['zone'] === 'staging' || body['zone'] === 'production' ? { zone: body['zone'] } : {}),
+        });
+        if (!result.ok) {
+          sendJson(res, statusForRefusal(result.error.code), result);
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /api/v1/reconcile-queue
+      if (method === 'GET' && url.pathname === '/api/v1/reconcile-queue') {
+        const limit = Number(url.searchParams.get('limit') ?? '50');
+        const items = await ctx.ledger.listVisibleReconcileQueue(token, limit);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // POST /api/v1/reconcile-queue/:actionId/resolve
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'reconcile-queue' &&
+        segments[4] === 'resolve'
+      ) {
+        const actionId = decodeURIComponent(segments[3] ?? '');
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const resolution = body['resolution'];
+        if (resolution !== 'APPLIED' && resolution !== 'ROLLED_BACK' && resolution !== 'DRIFT_CONFLICT') {
+          sendJson(res, 400, err('INVALID_PARAMS', 'resolution must be APPLIED | ROLLED_BACK | DRIFT_CONFLICT'));
+          return;
+        }
+        const resolved = await ctx.ledger.resolveByOperator({
+          actionId,
+          operatorToken: token,
+          resolution,
+          evidenceRef: typeof body['evidenceRef'] === 'string' ? body['evidenceRef'] : '',
+        });
+        sendJson(res, resolved.ok ? 200 : statusForRefusal(resolved.error.code), resolved);
+        return;
+      }
+
+      // GET /api/v1/audit
+      if (method === 'GET' && url.pathname === '/api/v1/audit') {
+        const limit = Number(url.searchParams.get('limit') ?? '50');
+        const items = await ctx.ledger.listVisibleAudit(token, limit);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // POST /api/v1/staging
+      if (method === 'POST' && url.pathname === '/api/v1/staging') {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const created = await ctx.staging.createCandidate({
+          candidateType: typeof body['candidateType'] === 'string' ? body['candidateType'] : '',
+          payload: (body['payload'] as JsonObject) ?? {},
+          provenanceQuote: typeof body['provenanceQuote'] === 'string' ? body['provenanceQuote'] : '',
+          sourceUri: typeof body['sourceUri'] === 'string' ? body['sourceUri'] : '',
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          nowIso: now(),
+        });
+        sendJson(res, created.ok ? 201 : statusForRefusal(created.error.code), created);
+        return;
+      }
+
+      // PATCH /api/v1/staging/:id/retype
+      if (
+        method === 'PATCH' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'staging' &&
+        segments[4] === 'retype'
+      ) {
+        const stagingId = decodeURIComponent(segments[3] ?? '');
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const retyped = await ctx.staging.retypeCandidate({
+          stagingId,
+          newCandidateType: typeof body['newCandidateType'] === 'string' ? body['newCandidateType'] : '',
+          token,
+          nowIso: now(),
+        });
+        sendJson(res, retyped.ok ? 200 : statusForRefusal(retyped.error.code), retyped);
+        return;
+      }
+
+      // POST /api/v1/tokens/revoke
+      if (method === 'POST' && url.pathname === '/api/v1/tokens/revoke') {
+        if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
+          sendJson(res, 403, err('FORBIDDEN', 'admin or visra_operator role required to revoke tokens'));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const tokenId = body?.['tokenId'];
+        const reason = body?.['reason'];
+        if (typeof tokenId !== 'string' || !tokenId.trim() || typeof reason !== 'string' || !reason.trim()) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'tokenId and reason are required'));
+          return;
+        }
+        await ctx.revocation.revoke(tokenId, reason);
+        sendJson(res, 200, { ok: true, value: { tokenId, revoked: true } });
+        return;
+      }
+
+      sendJson(res, 404, err('TARGET_NOT_FOUND', 'Route not found'));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg === 'PAYLOAD_TOO_LARGE') {
+        sendJson(res, 413, err('INVALID_PARAMS', 'Request body exceeds 256KB limit'));
+        return;
+      }
+      sendJson(res, 500, err('INVALID_PARAMS', 'Internal error'));
+    }
+  };
+}
 
 function parseRole(argv: readonly string[]): VisraRole {
   const flag = argv.find((a) => a.startsWith('--role='));
@@ -31,10 +384,12 @@ function parseRole(argv: readonly string[]): VisraRole {
   process.exit(2);
 }
 
-function requireProductionEnv(): void {
-  const mode = process.env['VISRA_MODE'] ?? 'production';
-  if (mode === 'local-dev') return;
-  const required = ['DATABASE_URL', 'DATABASE_READONLY_URL', 'VISRA_TOKEN_SIGNING_KEY'];
+function requireEnv(): {
+  databaseUrl: string;
+  readOnlyUrl: string;
+  signingKey: string;
+} {
+  const required = ['DATABASE_URL', 'DATABASE_READONLY_URL', 'VISRA_TOKEN_SIGNING_KEY'] as const;
   const missing = required.filter((k) => {
     const v = process.env[k];
     return !v || v.trim() === '' || v.includes('CHANGE_ME');
@@ -45,71 +400,71 @@ function requireProductionEnv(): void {
     );
     process.exit(1);
   }
+  const signingKey = process.env['VISRA_TOKEN_SIGNING_KEY'] ?? '';
+  const keyCheck = assertStrongSigningKey(signingKey);
+  if (!keyCheck.ok) {
+    console.error(`Startup aborted (fail-closed): ${keyCheck.error.message}`);
+    process.exit(1);
+  }
+  return {
+    databaseUrl: process.env['DATABASE_URL'] ?? '',
+    readOnlyUrl: process.env['DATABASE_READONLY_URL'] ?? '',
+    signingKey,
+  };
 }
 
-function buildEmptyDefaultLedger(): {
-  ledger: ActionLedger;
-  objectTypes: Map<string, ObjectTypeDef>;
-  actionTypes: Map<string, ActionTypeDef>;
-  staging: InMemoryStagingStore;
+function createRuntimeFromEnv(): {
+  ctx: VisraServerContext;
+  writePool: pg.Pool;
+  readOnlyPool: pg.Pool;
 } {
+  const env = requireEnv();
+  const writePool = new Pool({ connectionString: env.databaseUrl });
+  const readOnlyPool = new Pool({ connectionString: env.readOnlyUrl });
+  const txWritePool = asTxPool(writePool);
   const objectTypes = new Map<string, ObjectTypeDef>();
   const actionTypes = new Map<string, ActionTypeDef>();
-  const ledger = new ActionLedger({
+  const policies: VisibilityPolicyRegistry = { getPolicy: () => undefined }; // Fail-closed until contracts loaded.
+  const ledger = new PgLedgerStore({
+    writePool: txWritePool,
+    readOnlyPool,
     objectTypes,
     actionTypes,
     adapters: new Map(),
-    policies: { getPolicy: () => undefined }, // Fail-closed until domain contract registers policies.
-    revocation: { isRevoked: async () => false },
+    policies,
     sourceReader: { getRow: async () => undefined },
   });
-  return { ledger, objectTypes, actionTypes, staging: new InMemoryStagingStore() };
+  const staging = new PgStagingStore({ writePool: txWritePool, readOnlyPool, policies });
+  const ctx: VisraServerContext = {
+    ledger,
+    staging,
+    objectTypes,
+    actionTypes,
+    policies,
+    signingKey: env.signingKey,
+    revocation: ledger.getRevocationStore(),
+    pingHealth: async () => {
+      try {
+        await readOnlyPool.query('SELECT 1');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+  return { ctx, writePool, readOnlyPool };
 }
 
-function startServer(port: number): void {
-  const { ledger, objectTypes } = buildEmptyDefaultLedger();
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://localhost:${port}`);
-    res.setHeader('content-type', 'application/json; charset=utf-8');
-
-    if (req.method === 'GET' && url.pathname === '/health') {
-      res.writeHead(200);
-      res.end(JSON.stringify({ status: 'ok', service: 'visra', role: 'server' }));
-      return;
-    }
-
-    // Fail-closed auth check on all non-health endpoints (no anonymous / self-declared bypass).
-    const authHeader = req.headers['authorization'];
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.writeHead(401);
-      res.end(JSON.stringify(err('UNAUTHORIZED', 'Bearer token required (fail-closed)')));
-      return;
-    }
-
-    // Placeholder token verifier seam — plug signed JWT/HMAC verification before production traffic.
-    res.writeHead(501);
-    res.end(
-      JSON.stringify({
-        ok: false,
-        error: {
-          code: 'UNAUTHORIZED',
-          message: 'Configure verified principal token decoder and domain contract registry',
-        },
-        registeredObjectTypes: objectTypes.size,
-        pendingReconcileCheck: ledger.listVisibleReconcileQueue(undefined).length,
-      }),
-    );
-  });
-
-  server.listen(port, () => {
-    console.log(`Visra server listening on :${port} (fail-closed mode)`);
-  });
-}
-
-function startMcpStdio(): void {
-  const { ledger, objectTypes } = buildEmptyDefaultLedger();
+function startMcpStdio(ctx: VisraServerContext): void {
+  const rawToken = process.env['VISRA_MCP_TOKEN'];
+  const tokenRes = verifySignedToken(rawToken, ctx.signingKey, new Date().toISOString());
+  if (!tokenRes.ok) {
+    console.error(`MCP startup aborted (fail-closed): ${tokenRes.error.message}`);
+    process.exit(1);
+  }
+  const sessionToken = tokenRes.value;
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (line) => {
+  rl.on('line', async (line) => {
     let parsed: { id?: JsonValue; method?: string; params?: Record<string, unknown> };
     try {
       parsed = JSON.parse(line) as typeof parsed;
@@ -134,49 +489,83 @@ function startMcpStdio(): void {
       return;
     }
     if (parsed.method === 'tools/list') {
-      // Bounded MCP surface: zero raw SQL or unfiltered search({}) tools.
-      const tools = Array.from(objectTypes.values()).map((ot) => ({
+      const searchTools = Array.from(ctx.objectTypes.values()).map((ot) => ({
         name: `search_${ot.typeName.toLowerCase()}`,
-        description: `Bounded, visibility-scoped search over ${ot.typeName} (max limit 100)`,
+        description: `Bounded visibility-scoped search over ${ot.typeName} (max limit 100)`,
+      }));
+      const actionTools = Array.from(ctx.actionTypes.values()).map((at) => ({
+        name: `action_${at.actionName}`,
+        description: `Governed single-effect action ${at.actionName} (tier=${at.adapterTier})`,
       }));
       process.stdout.write(
-        JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? null, result: { tools } }) + '\n',
+        JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? null, result: { tools: [...searchTools, ...actionTools] } }) + '\n',
       );
       return;
     }
     if (parsed.method === 'tools/call') {
-      const token: DelegatedToken | undefined = undefined;
-      if (!token) {
+      const toolName = String(parsed.params?.['name'] ?? '');
+      const toolArgs = (parsed.params?.['arguments'] as Record<string, unknown>) ?? {};
+      if (await ctx.revocation.isRevoked(sessionToken.tokenId)) {
         process.stdout.write(
           JSON.stringify({
             jsonrpc: '2.0',
             id: parsed.id ?? null,
             result: {
               isError: true,
-              content: [{ type: 'text', text: JSON.stringify(err('UNAUTHORIZED', 'Verified MCP principal token required (fail-closed)')) }],
+              content: [{ type: 'text', text: JSON.stringify(err('TOKEN_REVOKED', 'MCP session token revoked')) }],
             },
           }) + '\n',
         );
         return;
       }
+      if (toolName.startsWith('action_')) {
+        const actionName = toolName.slice('action_'.length);
+        const result = await ctx.ledger.execute({
+          actionName,
+          idempotencyKey: String(toolArgs['idempotencyKey'] ?? ''),
+          params: (toolArgs['params'] as Record<string, unknown>) ?? {},
+          token: sessionToken,
+          envelope: {
+            touchedUntrustedFreeText: true,
+            touchedExternalDocs: true,
+            isAgentCaller: true,
+            taintSources: ['mcp_agent_session'],
+          },
+        });
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsed.id ?? null,
+            result: {
+              isError: !result.ok,
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+            },
+          }) + '\n',
+        );
+        return;
+      }
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: parsed.id ?? null,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify(err('UNKNOWN_ACTION', `Unknown tool "${toolName}"`)) }],
+          },
+        }) + '\n',
+      );
+      return;
     }
-    // Keep unused helper referenced cleanly while contract registry is empty.
-    void buildBoundedSelectSql;
-    void ledger;
     process.stdout.write(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: parsed.id ?? null,
-        error: { code: -32601, message: 'Method not found' },
-      }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? null, error: { code: -32601, message: 'Method not found' } }) + '\n',
     );
   });
 }
 
-function runCli(argv: readonly string[]): void {
+async function runCli(argv: readonly string[]): Promise<void> {
   const cmd = argv[0];
-  const allowLossy = argv.includes('--allow-lossy');
   if (cmd === 'export-ir') {
+    const allowLossy = argv.includes('--allow-lossy');
     const result = exportContractIr({
       objectTypes: [],
       linkTypes: [],
@@ -190,35 +579,95 @@ function runCli(argv: readonly string[]): void {
     console.log(JSON.stringify(result.value, null, 2));
     return;
   }
-  console.log('Usage: visra --role=cli <export-ir [--allow-lossy]>');
-}
-
-function runReconciler(): void {
-  const intervalMs = Number(process.env['VISRA_RECONCILER_INTERVAL_MS'] ?? '5000');
-  const { ledger } = buildEmptyDefaultLedger();
-  console.log(`Visra read-only reconciler ready (interval ${intervalMs}ms, zero mutations permitted)`);
-  void ledger;
-}
-
-const args = process.argv.slice(2);
-const role = parseRole(args);
-if (role !== 'cli') {
-  requireProductionEnv();
-}
-
-switch (role) {
-  case 'server': {
-    const port = Number(process.env['VISRA_PORT'] ?? '8080');
-    startServer(port);
-    break;
+  if (cmd === 'migrate') {
+    const env = requireEnv();
+    const pool = new Pool({ connectionString: env.databaseUrl });
+    try {
+      const sqlPath = path.resolve(process.cwd(), 'migrations/001_visra_core.sql');
+      const ddl = await fs.readFile(sqlPath, 'utf8');
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(ddl);
+        await client.query('COMMIT');
+        console.log('Applied migrations/001_visra_core.sql');
+      } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+      } finally {
+        client.release();
+      }
+    } finally {
+      await pool.end();
+    }
+    return;
   }
-  case 'mcp':
-    startMcpStdio();
-    break;
-  case 'reconciler':
-    runReconciler();
-    break;
-  case 'cli':
-    runCli(args.filter((a) => !a.startsWith('--role=')));
-    break;
+  if (cmd === 'revoke-token') {
+    const tokenId = argv[1];
+    const reason = argv.slice(2).join(' ') || 'operator_revoked';
+    if (!tokenId) {
+      console.error('Usage: visra --role=cli revoke-token <tokenId> <reason>');
+      process.exit(2);
+    }
+    const { ctx, writePool, readOnlyPool } = createRuntimeFromEnv();
+    try {
+      const revoker = new PgRevocationLookup(asTxPool(writePool));
+      await revoker.revoke(tokenId, reason);
+      console.log(`Revoked token "${tokenId}" (${reason})`);
+      void ctx;
+    } finally {
+      await writePool.end();
+      await readOnlyPool.end();
+    }
+    return;
+  }
+  if (cmd === 'reconcile-once') {
+    const { ctx, writePool, readOnlyPool } = createRuntimeFromEnv();
+    try {
+      const count = await ctx.ledger.reconcilePendingBatch(50);
+      console.log(`Reconciled ${count} pending/reconciling action(s)`);
+    } finally {
+      await writePool.end();
+      await readOnlyPool.end();
+    }
+    return;
+  }
+  console.log(
+    'Usage: visra --role=cli <migrate | export-ir [--allow-lossy] | revoke-token <id> <reason> | reconcile-once>',
+  );
+}
+
+function isDirectExecution(): boolean {
+  const invoked = process.argv[1];
+  if (!invoked) return false;
+  return invoked.endsWith('/main.js') || invoked.endsWith('/main.ts');
+}
+
+if (isDirectExecution()) {
+  const args = process.argv.slice(2);
+  const role = parseRole(args);
+
+  if (role === 'cli') {
+    runCli(args.filter((a) => !a.startsWith('--role='))).catch((e) => {
+      console.error(e);
+      process.exit(1);
+    });
+  } else {
+    const { ctx } = createRuntimeFromEnv();
+    if (role === 'server') {
+      const port = Number(process.env['VISRA_PORT'] ?? '8080');
+      const server = http.createServer(createVisraHttpHandler(ctx));
+      server.listen(port, () => {
+        console.log(`Visra server listening on :${port} (Postgres + fail-closed auth)`);
+      });
+    } else if (role === 'mcp') {
+      startMcpStdio(ctx);
+    } else {
+      const intervalMs = Number(process.env['VISRA_RECONCILER_INTERVAL_MS'] ?? '5000');
+      console.log(`Visra read-only reconciler running (interval ${intervalMs}ms)`);
+      setInterval(() => {
+        ctx.ledger.reconcilePendingBatch(25).catch((e) => console.error('reconcile error:', e));
+      }, intervalMs);
+    }
+  }
 }

@@ -15,7 +15,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "test": "npm run check:boundaries && npm run build && node --test dist/tests/*.test.js",
-    "demo": "npm run build && node dist/examples/demo.js",
     "start": "node dist/src/main.js --role=server",
     "start:mcp": "node dist/src/main.js --role=mcp",
     "start:reconciler": "node dist/src/main.js --role=reconciler",

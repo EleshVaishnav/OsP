@@ -16,7 +16,7 @@ const ALLOWED_IMPORTS = {
   contract: new Set([]),
   policy: new Set(['contract']),
   taint: new Set(['contract']),
-  staging: new Set(['contract', 'taint']),
+  staging: new Set(['contract', 'taint', 'policy']),
   query: new Set(['contract', 'policy']),
   adapters: new Set(['contract', 'policy']),
   export: new Set(['contract']),

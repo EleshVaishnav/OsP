@@ -2,14 +2,17 @@
 
 > *"A Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations—not a Palantir clone, query engine, or read-side inference boundary."*
 
-**Status:** Active Day-1 standalone scaffold (TypeScript / Node 24+ + Postgres). All three paper conformance stress tests are complete under [`conformance/`](conformance/), and `src/` enforces invariants `I1`–`I8` with acyclic module boundaries. *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
+**Status:** Standalone TypeScript / Node 24+ + Postgres backend (`src/` enforces `I1`–`I8` with acyclic modules, HMAC-SHA256 token verification, durable Postgres ledger/staging stores, HTTP API, bounded MCP stdio, reconciler loop, and CLI). *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
-## Quickstart (No Postgres Needed)
+## Commands
 
 ```bash
 npm install
-npm run demo    # Watch all 6 Visra safety rules run live in plain English
-npm test        # Boundary check + strict TypeScript build + 13/13 safety tests
+npm test                    # Boundary check + strict TypeScript build + full test suite
+npm run cli -- migrate      # Apply migrations/001_visra_core.sql to DATABASE_URL
+npm start                   # HTTP API server (--role=server, fail-closed env check)
+npm run start:mcp           # Bounded MCP stdio (--role=mcp, requires VISRA_MCP_TOKEN)
+npm run start:reconciler    # Read-only reconciler loop (--role=reconciler)
 ```
 
 ## Three Unresolvable Trade-Offs (Read First)
