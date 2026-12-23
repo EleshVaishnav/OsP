@@ -257,11 +257,11 @@ test(
       assert.equal((await store2.listVisibleAudit(US_TOKEN)).length, 0);
       assert.ok((await store2.listVisibleAudit(EU_TOKEN)).length >= 2);
 
-      // 6. Staging Zone 1 free retype on real Postgres 17.
+      // 6. Staging Zone 1 free retype + atomic Zone 1 -> Zone 2 promotion on real Postgres 17.
       const staging = new PgStagingStore({ writePool: txWrite, readOnlyPool: roPool, policies });
       const draft = await staging.createCandidate({
         candidateType: 'Tool',
-        payload: { order_id: 'PG-9' },
+        payload: { order_id: 'PG-9', status: 'pending', region: 'EU', classification: 'RESTRICTED' },
         provenanceQuote: 'line 7',
         sourceUri: 'report.pdf',
         visibilityMarkings: { region: 'EU', classification: 'RESTRICTED' },
@@ -284,6 +284,77 @@ test(
         });
         assert.equal(euRetype.ok, true);
         if (euRetype.ok) assert.equal(euRetype.value.candidateType, 'Malware');
+
+        // Agent promotion blocked (I7).
+        const agentPromote = await staging.promoteCandidate({
+          stagingId: draft.value.stagingId,
+          targetTypeDef: ORDER_DEF,
+          token: EU_TOKEN,
+          isAgentCaller: true,
+          nowIso: '2026-12-24T00:02:00.000Z',
+        });
+        assert.equal(agentPromote.ok, false);
+        if (!agentPromote.ok) assert.equal(agentPromote.error.code, 'HUMAN_APPROVAL_REQUIRED');
+
+        // Unauthorized US caller gets masked TARGET_NOT_FOUND.
+        const usPromote = await staging.promoteCandidate({
+          stagingId: draft.value.stagingId,
+          targetTypeDef: ORDER_DEF,
+          token: US_TOKEN,
+          isAgentCaller: false,
+          nowIso: '2026-12-24T00:02:00.000Z',
+        });
+        assert.equal(usPromote.ok, false);
+        if (!usPromote.ok) assert.equal(usPromote.error.code, 'TARGET_NOT_FOUND');
+
+        // Human EU promotion succeeds atomically -> row lands in visra_test_orders + audit log.
+        const promoted = await staging.promoteCandidate({
+          stagingId: draft.value.stagingId,
+          targetTypeDef: ORDER_DEF,
+          token: EU_TOKEN,
+          isAgentCaller: false,
+          nowIso: '2026-12-24T00:02:00.000Z',
+        });
+        assert.equal(promoted.ok, true);
+        const zone2Row = await roPool.query('SELECT * FROM "visra_test_orders" WHERE "order_id" = $1', ['PG-9']);
+        assert.equal(zone2Row.rows.length, 1);
+
+        // Double promotion rejected.
+        const doublePromote = await staging.promoteCandidate({
+          stagingId: draft.value.stagingId,
+          targetTypeDef: ORDER_DEF,
+          token: EU_TOKEN,
+          isAgentCaller: false,
+          nowIso: '2026-12-24T00:03:00.000Z',
+        });
+        assert.equal(doublePromote.ok, false);
+        if (!doublePromote.ok) assert.equal(doublePromote.error.code, 'PROMOTION_INVALID');
+      }
+
+      // Atomic rollback on Zone 2 PK collision leaves staging record unpromoted.
+      const dupDraft = await staging.createCandidate({
+        candidateType: 'Order',
+        payload: { order_id: 'PG-1', status: 'pending', region: 'EU', classification: 'RESTRICTED' },
+        provenanceQuote: 'duplicate pk test',
+        sourceUri: 'report2.pdf',
+        visibilityMarkings: { region: 'EU', classification: 'RESTRICTED' },
+        nowIso: '2026-12-24T00:04:00.000Z',
+      });
+      assert.equal(dupDraft.ok, true);
+      if (dupDraft.ok) {
+        const dupPromote = await staging.promoteCandidate({
+          stagingId: dupDraft.value.stagingId,
+          targetTypeDef: ORDER_DEF,
+          token: EU_TOKEN,
+          isAgentCaller: false,
+          nowIso: '2026-12-24T00:04:00.000Z',
+        });
+        assert.equal(dupPromote.ok, false);
+        const checkStg = await roPool.query<{ promoted_entity_pk: string | null }>(
+          'SELECT "promoted_entity_pk" FROM "visra_staging_candidates" WHERE "staging_id" = $1',
+          [dupDraft.value.stagingId],
+        );
+        assert.equal(checkStg.rows[0]?.promoted_entity_pk, null);
       }
 
       // 7. Revocation persists in real Postgres 17.

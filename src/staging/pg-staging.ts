@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import {
   assertStorableJson,
   err,
+  isValidIdentifier,
   ok,
   type JsonObject,
   type ObjectTypeDef,
@@ -22,6 +23,10 @@ export interface StagingSqlClient {
     text: string,
     values?: readonly unknown[],
   ): Promise<{ readonly rows: readonly T[]; readonly rowCount: number | null }>;
+}
+
+export interface StagingTxPool extends StagingSqlClient {
+  connect(): Promise<StagingSqlClient & { release(): void }>;
 }
 
 interface StagingDbRow {
@@ -61,13 +66,13 @@ function mapRow(r: StagingDbRow): StagingCandidate {
 }
 
 export class PgStagingStore {
-  private readonly writePool: StagingSqlClient;
+  private readonly writePool: StagingTxPool;
   private readonly readOnlyPool: StagingSqlClient;
   private readonly policies: VisibilityPolicyRegistry;
   private readonly validator = new InMemoryStagingStore();
 
   constructor(args: {
-    readonly writePool: StagingSqlClient;
+    readonly writePool: StagingTxPool;
     readonly readOnlyPool: StagingSqlClient;
     readonly policies: VisibilityPolicyRegistry;
   }) {
@@ -175,5 +180,127 @@ export class PgStagingStore {
     isAgentCaller: boolean,
   ): Result<{ readonly entityPk: string; readonly validatedData: JsonObject }> {
     return this.validator.validatePromotion(candidate, targetTypeDef, reviewerActorId, isAgentCaller);
+  }
+
+  /**
+   * Atomically promotes a Zone 1 staging candidate into a strict Zone 2 Postgres table (I7).
+   * - Requires a human reviewer (isAgentCaller=false).
+   * - Locks the staging row FOR UPDATE to prevent double promotion.
+   * - Visibility-scoped: unauthorized callers receive identical TARGET_NOT_FOUND.
+   * - Parameterized allowlisted INSERT into Zone 2 + staging update + audit log in ONE tx.
+   */
+  public async promoteCandidate(args: {
+    readonly stagingId: string;
+    readonly targetTypeDef: ObjectTypeDef;
+    readonly token: DelegatedToken | undefined;
+    readonly isAgentCaller: boolean;
+    readonly nowIso: string;
+  }): Promise<Result<{ readonly stagingId: string; readonly entityType: string; readonly entityPk: string }>> {
+    if (!args.token) return err('UNAUTHORIZED', 'Missing principal token (fail-closed)');
+    if (args.isAgentCaller) {
+      return err(
+        'HUMAN_APPROVAL_REQUIRED',
+        'Promotion from Zone 1 staging to Zone 2 production requires a human actor (I7)',
+      );
+    }
+    if (!isValidIdentifier(args.targetTypeDef.backingTable)) {
+      return err('INVALID_IDENTIFIER', `Invalid target table "${args.targetTypeDef.backingTable}"`);
+    }
+
+    const client = await this.writePool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const lockedRes = await client.query<StagingDbRow>(
+        `SELECT * FROM "visra_staging_candidates" WHERE "staging_id" = $1 FOR UPDATE`,
+        [args.stagingId],
+      );
+      const existing = lockedRes.rows[0];
+      if (!existing) {
+        await client.query('ROLLBACK');
+        return err('TARGET_NOT_FOUND', `Staging candidate "${args.stagingId}" not found`);
+      }
+
+      const policy = this.policies.getPolicy(args.targetTypeDef.typeName, args.token);
+      if (!evaluatePredicateOnRow(policy, args.token, existing.visibility_markings)) {
+        await client.query('ROLLBACK');
+        return err('TARGET_NOT_FOUND', `Staging candidate "${args.stagingId}" not found`);
+      }
+
+      if (existing.promoted_entity_pk) {
+        await client.query('ROLLBACK');
+        return err('PROMOTION_INVALID', `Staging candidate "${args.stagingId}" is already promoted`);
+      }
+
+      const mapped = mapRow(existing);
+      const validated = this.validator.validatePromotion(
+        mapped,
+        args.targetTypeDef,
+        args.token.actorId,
+        false,
+      );
+      if (!validated.ok) {
+        await client.query('ROLLBACK');
+        return validated;
+      }
+
+      // Build strictly allowlisted, parameterized INSERT into Zone 2 table (zero f-string injection).
+      const colNames = Object.keys(validated.value.validatedData).sort();
+      const quotedCols: string[] = [];
+      const placeholders: string[] = [];
+      const values: unknown[] = [];
+      for (let i = 0; i < colNames.length; i += 1) {
+        const col = colNames[i]!;
+        if (!isValidIdentifier(col) || !args.targetTypeDef.fields[col]) {
+          await client.query('ROLLBACK');
+          return err('INVALID_IDENTIFIER', `Column "${col}" is not allowlisted on "${args.targetTypeDef.typeName}"`);
+        }
+        quotedCols.push(`"${col}"`);
+        placeholders.push(`$${i + 1}`);
+        values.push(validated.value.validatedData[col]);
+      }
+
+      await client.query(
+        `INSERT INTO "${args.targetTypeDef.backingTable}" (${quotedCols.join(', ')}) VALUES (${placeholders.join(', ')})`,
+        values,
+      );
+
+      await client.query(
+        `UPDATE "visra_staging_candidates"
+         SET "promoted_entity_pk" = $2, "promoted_at" = $3, "promoted_by" = $4, "updated_at" = $3
+         WHERE "staging_id" = $1`,
+        [args.stagingId, validated.value.entityPk, args.nowIso, args.token.actorId],
+      );
+
+      await client.query(
+        `INSERT INTO "visra_audit_log" (
+           "audit_id", "action_id", "event_type", "action_type",
+           "entity_type", "entity_id", "actor_id", "caller_chain",
+           "outcome_state", "error_code", "detail_json", "visibility_markings", "recorded_at"
+         ) VALUES ($1,NULL,'staging_promoted','promoteStagingCandidate',$2,$3,$4,$5::jsonb,'APPLIED',NULL,$6::jsonb,$7::jsonb,$8)`,
+        [
+          `aud_${randomUUID()}`,
+          args.targetTypeDef.typeName,
+          validated.value.entityPk,
+          args.token.actorId,
+          JSON.stringify(args.token.callerChain),
+          JSON.stringify({ stagingId: args.stagingId, provenanceQuote: existing.provenance_quote }),
+          JSON.stringify(existing.visibility_markings),
+          args.nowIso,
+        ],
+      );
+
+      await client.query('COMMIT');
+      return ok({
+        stagingId: args.stagingId,
+        entityType: args.targetTypeDef.typeName,
+        entityPk: validated.value.entityPk,
+      });
+    } catch (e) {
+      await client.query('ROLLBACK');
+      return err('PROMOTION_INVALID', e instanceof Error ? e.message : String(e));
+    } finally {
+      client.release();
+    }
   }
 }

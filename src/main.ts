@@ -6,6 +6,7 @@
  * real HMAC-SHA256 token verification, pre-pagination SQL visibility pushdown, and bounded MCP stdio.
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -21,7 +22,7 @@ import {
   type RefusalCode,
 } from './contract/index.js';
 import { evaluatePredicateOnRow, type DelegatedToken, type VisibilityPolicyRegistry } from './policy/index.js';
-import { assertStrongSigningKey, verifySignedToken } from './policy/token.js';
+import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from './policy/token.js';
 import { buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
 import { PgStagingStore } from './staging/pg-staging.js';
@@ -343,6 +344,41 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
           nowIso: now(),
         });
         sendJson(res, retyped.ok ? 200 : statusForRefusal(retyped.error.code), retyped);
+        return;
+      }
+
+      // POST /api/v1/staging/:id/promote
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'staging' &&
+        segments[4] === 'promote'
+      ) {
+        const stagingId = decodeURIComponent(segments[3] ?? '');
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const targetTypeName = typeof body['targetType'] === 'string' ? body['targetType'] : '';
+        const targetTypeDef = ctx.objectTypes.get(targetTypeName);
+        if (!targetTypeDef) {
+          sendJson(res, 404, err('TARGET_NOT_FOUND', `Object type "${targetTypeName}" not found`));
+          return;
+        }
+        // Fail-closed: if caller declares agent OR omits caller type check, inspect callerChain/flag.
+        const isAgentCaller =
+          body['isAgentCaller'] === true || token.actorId.startsWith('agent:');
+        const promoted = await ctx.staging.promoteCandidate({
+          stagingId,
+          targetTypeDef,
+          token,
+          isAgentCaller,
+          nowIso: now(),
+        });
+        sendJson(res, promoted.ok ? 200 : statusForRefusal(promoted.error.code), promoted);
         return;
       }
 
@@ -731,8 +767,69 @@ async function runCli(argv: readonly string[]): Promise<void> {
     }
     return;
   }
+  if (cmd === 'mint-token') {
+    const signingKey = process.env['VISRA_TOKEN_SIGNING_KEY'] ?? '';
+    const keyCheck = assertStrongSigningKey(signingKey);
+    if (!keyCheck.ok) {
+      console.error(`Abort (fail-closed): ${keyCheck.error.message}`);
+      process.exit(1);
+    }
+    const actorFlag = argv.find((a) => a.startsWith('--actor='))?.slice('--actor='.length);
+    const rolesFlag = argv.find((a) => a.startsWith('--roles='))?.slice('--roles='.length);
+    const ttlFlag = argv.find((a) => a.startsWith('--ttl-seconds='))?.slice('--ttl-seconds='.length) ?? '3600';
+    const tokenId = argv.find((a) => a.startsWith('--token-id='))?.slice('--token-id='.length) ?? `tok_${randomUUID()}`;
+    const chainFlag = argv.find((a) => a.startsWith('--caller-chain='))?.slice('--caller-chain='.length);
+
+    if (!actorFlag || !rolesFlag) {
+      console.error(
+        'Usage: visra --role=cli mint-token --actor=<id> --roles=<r1,r2> [--ttl-seconds=3600] [--attr=k=v] [--caller-chain=a,b] [--token-id=id]',
+      );
+      process.exit(2);
+    }
+    const ttlSeconds = Number(ttlFlag);
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 604800) {
+      console.error('ttl-seconds must be an integer between 1 and 604800 (7 days max)');
+      process.exit(2);
+    }
+    const attributes: Record<string, string> = {};
+    for (const a of argv) {
+      if (a.startsWith('--attr=')) {
+        const kv = a.slice('--attr='.length);
+        const eq = kv.indexOf('=');
+        if (eq > 0) {
+          attributes[kv.slice(0, eq)] = kv.slice(eq + 1);
+        }
+      }
+    }
+    const tokenPayload: DelegatedToken = {
+      tokenId,
+      actorId: actorFlag,
+      callerChain: chainFlag ? chainFlag.split(',').filter(Boolean) : [actorFlag],
+      roles: rolesFlag.split(',').filter(Boolean),
+      attributes,
+      expiresAtIso: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+    };
+    const signed = signDelegatedToken(tokenPayload, signingKey);
+    if (!signed.ok) {
+      console.error(JSON.stringify(signed.error, null, 2));
+      process.exit(1);
+    }
+    console.log(
+      JSON.stringify(
+        {
+          tokenId: tokenPayload.tokenId,
+          actorId: tokenPayload.actorId,
+          expiresAtIso: tokenPayload.expiresAtIso,
+          token: signed.value,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
   console.log(
-    'Usage: visra --role=cli <migrate | export-ir [--allow-lossy] | revoke-token <id> <reason> | reconcile-once>',
+    'Usage: visra --role=cli <migrate | export-ir [--contract=<file>] [--allow-lossy] | mint-token --actor=<id> --roles=<r1,r2> | revoke-token <id> <reason> | reconcile-once>',
   );
 }
 

@@ -11,6 +11,8 @@ npm install
 npm test                                    # Boundary check + strict TypeScript build + full test suite
 npm run cli -- migrate                      # Apply migrations/001_visra_core.sql to DATABASE_URL
 npm run cli -- export-ir --contract=<file>  # Emit SQL DDL + JSON Schema + LossReport (add --allow-lossy if closures exist)
+npm run cli -- mint-token --actor=user:ops --roles=ops --ttl-seconds=3600 --attr=region=EU
+npm run cli -- revoke-token <tokenId> <reason>
 VISRA_CONTRACT_MODULE=<file> npm start      # HTTP API server (--role=server, fail-closed env + contract check)
 VISRA_CONTRACT_MODULE=<file> npm run start:mcp         # Bounded MCP stdio (requires VISRA_MCP_TOKEN)
 VISRA_CONTRACT_MODULE=<file> npm run start:reconciler  # Read-only reconciler loop

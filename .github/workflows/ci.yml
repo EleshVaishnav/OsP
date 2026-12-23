@@ -1,0 +1,81 @@
+name: Visra CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: visra
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_superuser_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d visra"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ci_superuser_password
+      DATABASE_URL: postgres://visra:ci_rw_password@127.0.0.1:5432/visra
+      DATABASE_READONLY_URL: postgres://visra_ro:ci_ro_password@127.0.0.1:5432/visra
+      VISRA_LIVE_PG_URL: postgres://visra:ci_rw_password@127.0.0.1:5432/visra
+      VISRA_LIVE_PG_RO_URL: postgres://visra_ro:ci_ro_password@127.0.0.1:5432/visra
+      VISRA_TOKEN_SIGNING_KEY: ci-signing-key-not-for-prod-minimum-32-chars!!
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Create separate write (visra) and SELECT-only (visra_ro) roles
+        run: |
+          psql -d visra -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE visra LOGIN PASSWORD 'ci_rw_password';
+          CREATE ROLE visra_ro LOGIN PASSWORD 'ci_ro_password';
+          ALTER DATABASE visra OWNER TO visra;
+          GRANT ALL ON SCHEMA public TO visra;
+          GRANT USAGE ON SCHEMA public TO visra_ro;
+          ALTER DEFAULT PRIVILEGES FOR ROLE visra IN SCHEMA public GRANT SELECT ON TABLES TO visra_ro;
+          SQL
+
+      - name: Build & run migrations via Visra CLI
+        run: |
+          npm run build
+          node dist/src/main.js --role=cli migrate
+
+      - name: Enforce SELECT-only privileges on existing tables for visra_ro
+        run: |
+          psql -d visra -v ON_ERROR_STOP=1 <<'SQL'
+          GRANT SELECT ON ALL TABLES IN SCHEMA public TO visra_ro;
+          REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM visra_ro;
+          SQL
+
+      - name: Run boundary checks, strict build, unit tests, and live Postgres 17 integration tests
+        run: npm test
