@@ -25,6 +25,7 @@ import { evaluatePredicateOnRow, type DelegatedToken, type VisibilityPolicyRegis
 import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from './policy/token.js';
 import { buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
+import { PgApprovalStore } from './ledger/approvals.js';
 import { PgStagingStore } from './staging/pg-staging.js';
 import { exportContractIr } from './export/index.js';
 import { loadDomainBundleFromPath, type ValidatedDomainBundle } from './loader.js';
@@ -39,6 +40,7 @@ const MAX_BODY_BYTES = 256 * 1024;
 export interface VisraServerContext {
   readonly ledger: PgLedgerStore;
   readonly staging: PgStagingStore;
+  readonly approvals?: PgApprovalStore;
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
   readonly actionTypes: ReadonlyMap<string, ActionTypeDef>;
   readonly policies: VisibilityPolicyRegistry;
@@ -237,13 +239,22 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
             ? envRaw.taintSources.filter((s): s is string => typeof s === 'string')
             : ['unspecified_caller_envelope'],
         };
+        let resolvedApproval = body['humanApproval'] as HumanApprovalGrant | undefined;
+        if (!resolvedApproval && typeof body['approvalId'] === 'string' && ctx.approvals) {
+          const loadedGrant = await ctx.approvals.getApprovedGrant(body['approvalId'], token, now());
+          if (!loadedGrant.ok) {
+            sendJson(res, statusForRefusal(loadedGrant.error.code), loadedGrant);
+            return;
+          }
+          resolvedApproval = loadedGrant.value;
+        }
         const result = await ctx.ledger.execute({
           actionName,
           idempotencyKey,
           params,
           token,
           envelope,
-          ...(body['humanApproval'] ? { humanApproval: body['humanApproval'] as HumanApprovalGrant } : {}),
+          ...(resolvedApproval ? { humanApproval: resolvedApproval } : {}),
           ...(typeof body['expectedRemoteVersion'] === 'string'
             ? { expectedRemoteVersion: body['expectedRemoteVersion'] }
             : {}),
@@ -382,6 +393,73 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // POST /api/v1/approvals
+      if (method === 'POST' && url.pathname === '/api/v1/approvals' && ctx.approvals) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const created = await ctx.approvals.createRequest({
+          actionName: typeof body['actionName'] === 'string' ? body['actionName'] : '',
+          idempotencyKey: typeof body['idempotencyKey'] === 'string' ? body['idempotencyKey'] : '',
+          entityType: typeof body['entityType'] === 'string' ? body['entityType'] : '',
+          entityId: typeof body['entityId'] === 'string' ? body['entityId'] : '',
+          params: (body['params'] as JsonObject) ?? {},
+          planHash: typeof body['planHash'] === 'string' ? body['planHash'] : '',
+          proposedDiff: (body['proposedDiff'] as JsonObject) ?? {},
+          taintReasons: Array.isArray(body['taintReasons'])
+            ? body['taintReasons'].filter((r): r is string => typeof r === 'string')
+            : [],
+          requesterToken: token,
+          visibilityMarkings: (body['visibilityMarkings'] as Readonly<Record<string, JsonValue>>) ?? {},
+          ...(typeof body['ttlSeconds'] === 'number' ? { ttlSeconds: body['ttlSeconds'] } : {}),
+          nowIso: now(),
+        });
+        sendJson(res, created.ok ? 201 : statusForRefusal(created.error.code), created);
+        return;
+      }
+
+      // GET /api/v1/approvals
+      if (method === 'GET' && url.pathname === '/api/v1/approvals' && ctx.approvals) {
+        const limit = Number(url.searchParams.get('limit') ?? '50');
+        const items = await ctx.approvals.listVisiblePending(token, limit);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // POST /api/v1/approvals/:approvalId/decide
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'approvals' &&
+        segments[4] === 'decide' &&
+        ctx.approvals
+      ) {
+        const approvalId = decodeURIComponent(segments[3] ?? '');
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const decision = body['decision'];
+        if (decision !== 'APPROVED' && decision !== 'REJECTED') {
+          sendJson(res, 400, err('INVALID_PARAMS', 'decision must be APPROVED | REJECTED'));
+          return;
+        }
+        const decided = await ctx.approvals.decideRequest({
+          approvalId,
+          approverToken: token,
+          decision,
+          decisionNote: typeof body['decisionNote'] === 'string' ? body['decisionNote'] : '',
+          nowIso: now(),
+        });
+        sendJson(res, decided.ok ? 200 : statusForRefusal(decided.error.code), decided);
+        return;
+      }
+
       // POST /api/v1/tokens/revoke
       if (method === 'POST' && url.pathname === '/api/v1/tokens/revoke') {
         if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
@@ -488,9 +566,15 @@ async function createRuntimeFromEnv(): Promise<{
     readOnlyPool,
     policies: bundle.policies,
   });
+  const approvals = new PgApprovalStore({
+    writePool: txWritePool,
+    readOnlyPool,
+    policies: bundle.policies,
+  });
   const ctx: VisraServerContext = {
     ledger,
     staging,
+    approvals,
     objectTypes: bundle.objectTypes,
     actionTypes: bundle.actionTypes,
     policies: bundle.policies,
@@ -718,14 +802,17 @@ async function runCli(argv: readonly string[]): Promise<void> {
     const env = requireEnv();
     const pool = new Pool({ connectionString: env.databaseUrl });
     try {
-      const sqlPath = path.resolve(process.cwd(), 'migrations/001_visra_core.sql');
-      const ddl = await fs.readFile(sqlPath, 'utf8');
+      const migDir = path.resolve(process.cwd(), 'migrations');
+      const entries = (await fs.readdir(migDir)).filter((f) => f.endsWith('.sql')).sort();
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        await client.query(ddl);
+        for (const file of entries) {
+          const ddl = await fs.readFile(path.join(migDir, file), 'utf8');
+          await client.query(ddl);
+        }
         await client.query('COMMIT');
-        console.log('Applied migrations/001_visra_core.sql');
+        console.log(`Applied migrations: ${entries.join(', ')}`);
       } catch (e) {
         await client.query('ROLLBACK');
         throw e;

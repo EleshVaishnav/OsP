@@ -5,6 +5,7 @@ import type { ActionTypeDef, JsonValue, ObjectTypeDef } from '../src/contract/in
 import type { DelegatedToken } from '../src/policy/index.js';
 import { buildBoundedSelectSql } from '../src/query/index.js';
 import { asTxPool, PgLedgerStore } from '../src/ledger/pg-store.js';
+import { PgApprovalStore } from '../src/ledger/approvals.js';
 import { PgStagingStore } from '../src/staging/pg-staging.js';
 
 const WRITE_URL = process.env['VISRA_LIVE_PG_URL'];
@@ -83,7 +84,7 @@ test(
       // Clean tables for idempotent reruns.
       await writePool.query('DROP TABLE IF EXISTS "visra_test_orders"');
       await writePool.query(
-        'TRUNCATE "visra_ontology_overlay", "visra_entity_fences", "visra_audit_log", "visra_action_journal", "visra_staging_candidates", "visra_revoked_tokens", "visra_export_audits"',
+        'TRUNCATE "visra_ontology_overlay", "visra_entity_fences", "visra_audit_log", "visra_action_journal", "visra_staging_candidates", "visra_revoked_tokens", "visra_export_audits", "visra_approval_requests"',
       );
       await writePool.query(`
         CREATE TABLE "visra_test_orders" (
@@ -361,6 +362,77 @@ test(
       await store2.getRevocationStore().revoke('tok_rev_1', 'compromised');
       assert.equal(await store2.getRevocationStore().isRevoked('tok_rev_1'), true);
       assert.equal(await store2.getRevocationStore().isRevoked('tok_not_revoked'), false);
+
+      // 8. Durable human approval workflow on real Postgres 17 (visibility, four-eyes, exact planHash).
+      const approvals = new PgApprovalStore({ writePool: txWrite, readOnlyPool: roPool, policies });
+      const reqRes = await approvals.createRequest({
+        actionName: 'cancelOrder',
+        idempotencyKey: 'apr_idem_1',
+        entityType: 'Order',
+        entityId: 'PG-1',
+        params: { orderId: 'PG-1' },
+        planHash: 'sha256_exact_plan_hash_123',
+        proposedDiff: { status: 'cancelled' },
+        taintReasons: ['Ticket.description'],
+        requesterToken: { ...EU_TOKEN, actorId: 'agent:support-bot' },
+        visibilityMarkings: { region: 'EU', classification: 'RESTRICTED' },
+        ttlSeconds: 900,
+        nowIso: '2026-12-24T00:00:00.000Z',
+      });
+      assert.equal(reqRes.ok, true);
+      if (!reqRes.ok) return;
+
+      // US caller cannot see or decide EU approval request.
+      assert.equal((await approvals.listVisiblePending(US_TOKEN)).length, 0);
+      assert.equal((await approvals.listVisiblePending(EU_TOKEN)).length, 1);
+      const usDecide = await approvals.decideRequest({
+        approvalId: reqRes.value.approvalId,
+        approverToken: { ...US_TOKEN, roles: ['visra_operator'] },
+        decision: 'APPROVED',
+        decisionNote: 'sneaky',
+        nowIso: '2026-12-24T00:01:00.000Z',
+      });
+      assert.equal(usDecide.ok, false);
+      if (!usDecide.ok) assert.equal(usDecide.error.code, 'TARGET_NOT_FOUND');
+
+      // Agent principal forbidden from approving.
+      const agentDecide = await approvals.decideRequest({
+        approvalId: reqRes.value.approvalId,
+        approverToken: { ...EU_OPERATOR, actorId: 'agent:sneaky' },
+        decision: 'APPROVED',
+        decisionNote: 'auto',
+        nowIso: '2026-12-24T00:01:00.000Z',
+      });
+      assert.equal(agentDecide.ok, false);
+      if (!agentDecide.ok) assert.equal(agentDecide.error.code, 'FORBIDDEN');
+
+      // Human EU operator approves -> returns grant bound to exact planHash.
+      const approved = await approvals.decideRequest({
+        approvalId: reqRes.value.approvalId,
+        approverToken: EU_OPERATOR,
+        decision: 'APPROVED',
+        decisionNote: 'verified ticket manually',
+        nowIso: '2026-12-24T00:02:00.000Z',
+      });
+      assert.equal(approved.ok, true);
+      if (approved.ok) assert.equal(approved.value.grant?.approvedPlanHash, 'sha256_exact_plan_hash_123');
+
+      // Double-decision rejected.
+      const doubleDecide = await approvals.decideRequest({
+        approvalId: reqRes.value.approvalId,
+        approverToken: EU_OPERATOR,
+        decision: 'REJECTED',
+        decisionNote: 'too late',
+        nowIso: '2026-12-24T00:03:00.000Z',
+      });
+      assert.equal(doubleDecide.ok, false);
+
+      // Durable grant lookup works for EU, masked TARGET_NOT_FOUND for US.
+      const grantOk = await approvals.getApprovedGrant(reqRes.value.approvalId, EU_TOKEN, '2026-12-24T00:05:00.000Z');
+      assert.equal(grantOk.ok, true);
+      const grantHidden = await approvals.getApprovedGrant(reqRes.value.approvalId, US_TOKEN, '2026-12-24T00:05:00.000Z');
+      assert.equal(grantHidden.ok, false);
+      if (!grantHidden.ok) assert.equal(grantHidden.error.code, 'TARGET_NOT_FOUND');
     } finally {
       await writePool.end();
       await roPool.end();
