@@ -8,11 +8,20 @@
 
 ```bash
 npm install
-npm test                    # Boundary check + strict TypeScript build + full test suite
-npm run cli -- migrate      # Apply migrations/001_visra_core.sql to DATABASE_URL
-npm start                   # HTTP API server (--role=server, fail-closed env check)
-npm run start:mcp           # Bounded MCP stdio (--role=mcp, requires VISRA_MCP_TOKEN)
-npm run start:reconciler    # Read-only reconciler loop (--role=reconciler)
+npm test                                    # Boundary check + strict TypeScript build + full test suite
+npm run cli -- migrate                      # Apply migrations/001_visra_core.sql to DATABASE_URL
+npm run cli -- export-ir --contract=<file>  # Emit SQL DDL + JSON Schema + LossReport (add --allow-lossy if closures exist)
+VISRA_CONTRACT_MODULE=<file> npm start      # HTTP API server (--role=server, fail-closed env + contract check)
+VISRA_CONTRACT_MODULE=<file> npm run start:mcp         # Bounded MCP stdio (requires VISRA_MCP_TOKEN)
+VISRA_CONTRACT_MODULE=<file> npm run start:reconciler  # Read-only reconciler loop
+```
+
+### Live PostgreSQL 17 Tests
+
+```bash
+VISRA_LIVE_PG_URL="postgres://visra:...@127.0.0.1:5432/visra" \
+VISRA_LIVE_PG_RO_URL="postgres://visra_ro:...@127.0.0.1:5432/visra" \
+npm test
 ```
 
 ## Three Unresolvable Trade-Offs (Read First)

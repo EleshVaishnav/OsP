@@ -21,7 +21,8 @@ const ALLOWED_IMPORTS = {
   adapters: new Set(['contract', 'policy']),
   export: new Set(['contract']),
   ledger: new Set(['contract', 'policy', 'taint', 'adapters']),
-  main: new Set(['contract', 'policy', 'taint', 'staging', 'query', 'ledger', 'adapters', 'export']),
+  loader: new Set(['contract', 'policy', 'adapters', 'ledger']),
+  main: new Set(['contract', 'policy', 'taint', 'staging', 'query', 'ledger', 'adapters', 'export', 'loader']),
 };
 
 const errors = [];
@@ -54,7 +55,12 @@ if (fs.existsSync(SRC)) {
     if (!file.endsWith('.ts')) continue;
     const rel = path.relative(SRC, file);
     const parts = rel.split(path.sep);
-    const mod = parts.length === 1 && parts[0] === 'main.ts' ? 'main' : parts[0];
+    const mod =
+      parts.length === 1 && parts[0] === 'main.ts'
+        ? 'main'
+        : parts.length === 1 && parts[0] === 'loader.ts'
+          ? 'loader'
+          : parts[0];
     const allowed = ALLOWED_IMPORTS[mod];
     if (!allowed) {
       errors.push(`UNKNOWN_MODULE: src/${rel} is outside the approved module DAG`);
@@ -81,7 +87,7 @@ if (fs.existsSync(SRC)) {
       if (target.startsWith('.')) {
         const resolved = path.resolve(path.dirname(file), target);
         const relTarget = path.relative(SRC, resolved);
-        const targetMod = relTarget.split(path.sep)[0];
+        const targetMod = relTarget.split(path.sep)[0].replace(/\.js$/, '');
         if (targetMod !== mod && !allowed.has(targetMod)) {
           errors.push(`DAG_VIOLATION: src/${mod} -> src/${targetMod} is forbidden (${rel})`);
         }

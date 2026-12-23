@@ -16,6 +16,7 @@ import {
   type ActionTypeDef,
   type JsonObject,
   type JsonValue,
+  type LinkTypeDef,
   type ObjectTypeDef,
   type RefusalCode,
 } from './contract/index.js';
@@ -25,6 +26,7 @@ import { buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
 import { PgStagingStore } from './staging/pg-staging.js';
 import { exportContractIr } from './export/index.js';
+import { loadDomainBundleFromPath, type ValidatedDomainBundle } from './loader.js';
 import type { ExecutionEnvelope, HumanApprovalGrant } from './taint/index.js';
 
 const { Pool } = pg;
@@ -413,34 +415,49 @@ function requireEnv(): {
   };
 }
 
-function createRuntimeFromEnv(): {
+async function createRuntimeFromEnv(): Promise<{
   ctx: VisraServerContext;
+  bundle: ValidatedDomainBundle;
   writePool: pg.Pool;
   readOnlyPool: pg.Pool;
-} {
+}> {
   const env = requireEnv();
+  const contractPath = process.env['VISRA_CONTRACT_MODULE'];
+  if (!contractPath || !contractPath.trim()) {
+    console.error(
+      'Startup aborted (fail-closed): VISRA_CONTRACT_MODULE must point to a compiled domain contract bundle',
+    );
+    process.exit(1);
+  }
+  const loaded = await loadDomainBundleFromPath(contractPath);
+  if (!loaded.ok) {
+    console.error(`Startup aborted (fail-closed): ${loaded.error.code}: ${loaded.error.message}`);
+    process.exit(1);
+  }
+  const bundle = loaded.value;
   const writePool = new Pool({ connectionString: env.databaseUrl });
   const readOnlyPool = new Pool({ connectionString: env.readOnlyUrl });
   const txWritePool = asTxPool(writePool);
-  const objectTypes = new Map<string, ObjectTypeDef>();
-  const actionTypes = new Map<string, ActionTypeDef>();
-  const policies: VisibilityPolicyRegistry = { getPolicy: () => undefined }; // Fail-closed until contracts loaded.
   const ledger = new PgLedgerStore({
     writePool: txWritePool,
     readOnlyPool,
-    objectTypes,
-    actionTypes,
-    adapters: new Map(),
-    policies,
-    sourceReader: { getRow: async () => undefined },
+    objectTypes: bundle.objectTypes,
+    actionTypes: bundle.actionTypes,
+    adapters: bundle.adapters,
+    policies: bundle.policies,
+    sourceReader: bundle.createSourceReader(readOnlyPool),
   });
-  const staging = new PgStagingStore({ writePool: txWritePool, readOnlyPool, policies });
+  const staging = new PgStagingStore({
+    writePool: txWritePool,
+    readOnlyPool,
+    policies: bundle.policies,
+  });
   const ctx: VisraServerContext = {
     ledger,
     staging,
-    objectTypes,
-    actionTypes,
-    policies,
+    objectTypes: bundle.objectTypes,
+    actionTypes: bundle.actionTypes,
+    policies: bundle.policies,
     signingKey: env.signingKey,
     revocation: ledger.getRevocationStore(),
     pingHealth: async () => {
@@ -452,7 +469,7 @@ function createRuntimeFromEnv(): {
       }
     },
   };
-  return { ctx, writePool, readOnlyPool };
+  return { ctx, bundle, writePool, readOnlyPool };
 }
 
 function startMcpStdio(ctx: VisraServerContext): void {
@@ -518,6 +535,56 @@ function startMcpStdio(ctx: VisraServerContext): void {
         );
         return;
       }
+      if (toolName.startsWith('search_')) {
+        const match = Array.from(ctx.objectTypes.values()).find(
+          (ot) => `search_${ot.typeName.toLowerCase()}` === toolName,
+        );
+        if (!match) {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: parsed.id ?? null,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify(err('TARGET_NOT_FOUND', `Unknown object search tool "${toolName}"`)) }],
+              },
+            }) + '\n',
+          );
+          return;
+        }
+        const searchReq: BoundedSearchRequest = {
+          filters: Array.isArray(toolArgs['filters']) ? (toolArgs['filters'] as BoundedSearchRequest['filters']) : [],
+          ...(typeof toolArgs['limit'] === 'number' ? { limit: toolArgs['limit'] } : {}),
+          ...(typeof toolArgs['cursorPk'] === 'string' ? { cursorPk: toolArgs['cursorPk'] } : {}),
+          includePendingLockHint: toolArgs['includePendingLockHint'] === true,
+        };
+        const policy = ctx.policies.getPolicy(match.typeName, sessionToken);
+        const built = buildBoundedSelectSql(match, policy, sessionToken, searchReq);
+        if (!built.ok) {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: parsed.id ?? null,
+              result: { isError: true, content: [{ type: 'text', text: JSON.stringify(built) }] },
+            }) + '\n',
+          );
+          return;
+        }
+        const rows = await ctx.ledger.runSafeReadQuery(built.value.sql, built.value.params);
+        const hasMore = rows.length > built.value.appliedLimit;
+        const items = hasMore ? rows.slice(0, built.value.appliedLimit) : rows;
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsed.id ?? null,
+            result: {
+              isError: false,
+              content: [{ type: 'text', text: JSON.stringify({ ok: true, value: { items, hasMore } }) }],
+            },
+          }) + '\n',
+        );
+        return;
+      }
       if (toolName.startsWith('action_')) {
         const actionName = toolName.slice('action_'.length);
         const result = await ctx.ledger.execute({
@@ -566,15 +633,47 @@ async function runCli(argv: readonly string[]): Promise<void> {
   const cmd = argv[0];
   if (cmd === 'export-ir') {
     const allowLossy = argv.includes('--allow-lossy');
+    const contractFlag = argv.find((a) => a.startsWith('--contract='));
+    const contractPath = contractFlag ? contractFlag.slice('--contract='.length) : process.env['VISRA_CONTRACT_MODULE'];
+    let objectTypes: readonly ObjectTypeDef[] = [];
+    let linkTypes: readonly LinkTypeDef[] = [];
+    let actionTypes: readonly ActionTypeDef[] = [];
+    if (contractPath) {
+      const loaded = await loadDomainBundleFromPath(contractPath);
+      if (!loaded.ok) {
+        console.error(JSON.stringify(loaded.error, null, 2));
+        process.exit(1);
+      }
+      objectTypes = Array.from(loaded.value.objectTypes.values());
+      linkTypes = loaded.value.linkTypes;
+      actionTypes = Array.from(loaded.value.actionTypes.values());
+    }
     const result = exportContractIr({
-      objectTypes: [],
-      linkTypes: [],
-      actionTypes: [],
+      objectTypes,
+      linkTypes,
+      actionTypes,
       allowLossy,
     });
     if (!result.ok) {
       console.error(JSON.stringify(result.error, null, 2));
       process.exit(1);
+    }
+    // Persist --allow-lossy audit record when DATABASE_URL is configured.
+    if (result.value.lossReport.requiresAllowLossy && process.env['DATABASE_URL']) {
+      const { ctx, writePool, readOnlyPool } = await createRuntimeFromEnv();
+      try {
+        await ctx.ledger.recordExportAudit({
+          exporterActor: process.env['USER'] ?? 'cli',
+          gitSha: process.env['VISRA_GIT_SHA'] ?? 'unknown',
+          structuralCount: result.value.lossReport.totalStructuralRules,
+          opaqueCount: result.value.lossReport.totalOpaqueClosures,
+          allowLossy,
+          actionIds: result.value.lossReport.actions.map((a) => a.actionName),
+        });
+      } finally {
+        await writePool.end();
+        await readOnlyPool.end();
+      }
     }
     console.log(JSON.stringify(result.value, null, 2));
     return;
@@ -609,7 +708,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
       console.error('Usage: visra --role=cli revoke-token <tokenId> <reason>');
       process.exit(2);
     }
-    const { ctx, writePool, readOnlyPool } = createRuntimeFromEnv();
+    const { ctx, writePool, readOnlyPool } = await createRuntimeFromEnv();
     try {
       const revoker = new PgRevocationLookup(readOnlyPool, asTxPool(writePool));
       await revoker.revoke(tokenId, reason);
@@ -622,7 +721,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
     return;
   }
   if (cmd === 'reconcile-once') {
-    const { ctx, writePool, readOnlyPool } = createRuntimeFromEnv();
+    const { ctx, writePool, readOnlyPool } = await createRuntimeFromEnv();
     try {
       const count = await ctx.ledger.reconcilePendingBatch(50);
       console.log(`Reconciled ${count} pending/reconciling action(s)`);
@@ -653,21 +752,29 @@ if (isDirectExecution()) {
       process.exit(1);
     });
   } else {
-    const { ctx } = createRuntimeFromEnv();
-    if (role === 'server') {
-      const port = Number(process.env['VISRA_PORT'] ?? '8080');
-      const server = http.createServer(createVisraHttpHandler(ctx));
-      server.listen(port, () => {
-        console.log(`Visra server listening on :${port} (Postgres + fail-closed auth)`);
+    createRuntimeFromEnv()
+      .then(({ ctx, bundle }) => {
+        if (role === 'server') {
+          const port = Number(process.env['VISRA_PORT'] ?? '8080');
+          const server = http.createServer(createVisraHttpHandler(ctx));
+          server.listen(port, () => {
+            console.log(
+              `Visra server listening on :${port} (bundle="${bundle.name}", types=${bundle.objectTypes.size}, actions=${bundle.actionTypes.size})`,
+            );
+          });
+        } else if (role === 'mcp') {
+          startMcpStdio(ctx);
+        } else {
+          const intervalMs = Number(process.env['VISRA_RECONCILER_INTERVAL_MS'] ?? '5000');
+          console.log(`Visra read-only reconciler running (bundle="${bundle.name}", interval ${intervalMs}ms)`);
+          setInterval(() => {
+            ctx.ledger.reconcilePendingBatch(25).catch((e) => console.error('reconcile error:', e));
+          }, intervalMs);
+        }
+      })
+      .catch((e) => {
+        console.error(e);
+        process.exit(1);
       });
-    } else if (role === 'mcp') {
-      startMcpStdio(ctx);
-    } else {
-      const intervalMs = Number(process.env['VISRA_RECONCILER_INTERVAL_MS'] ?? '5000');
-      console.log(`Visra read-only reconciler running (interval ${intervalMs}ms)`);
-      setInterval(() => {
-        ctx.ledger.reconcilePendingBatch(25).catch((e) => console.error('reconcile error:', e));
-      }, intervalMs);
-    }
   }
 }
