@@ -2,7 +2,7 @@
 
 > *"A Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations—not a Palantir clone, query engine, or read-side inference boundary."*
 
-**Status:** Pre-code specification & RFC stage. Zero implementation code written by design until the [7-day RFC](docs/rfc/0001-operational-ontology-hardening-rfc.md) concludes and all three paper conformance stress tests pass review.
+**Status:** Active Day-1 standalone scaffold (TypeScript / Node 24+ + Postgres). All three paper conformance stress tests are complete under [`conformance/`](conformance/), and `src/` enforces invariants `I1`–`I8` with acyclic module boundaries. *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
 ## Three Unresolvable Trade-Offs (Read First)
 

@@ -1,8 +1,7 @@
 # RFC-0001: Hardening Operational Ontology for Multi-Writer & Agentic Write Safety
 
-> **Target Repo:** `https://github.com/gura105/operational-ontology` (Issue / Discussion — **NO code PR attached**)  
-> **Time-box:** **7 calendar days** from posting.  
-> **Exit Criteria (Flip to Standalone Repo):** (a) explicit "out of scope" reply, (b) decision to keep the reference strictly SQLite + sync single-writer, or (c) no scope alignment by Day 7.
+> **Status:** **Archived / Skipped** — proceeded directly as standalone **Visra** (Apache-2.0) per updated [ADR-0004](../adr/0004-repo-strategy-rfc-then-single-package.md). Kept for design-history context only.
+> **Original Target Repo:** `https://github.com/gura105/operational-ontology` (MIT)
 
 ---
 

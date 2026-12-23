@@ -1,0 +1,34 @@
+# Minimal 2-container reference topology: core + postgres (zero ES/RabbitMQ/Redis/CubeStore).
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: visra
+      POSTGRES_USER: visra
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - visra_pg:/var/lib/postgresql/data
+      - ../../migrations/001_visra_core.sql:/docker-entrypoint-initdb.d/001_visra_core.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U visra -d visra"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  visra:
+    build: ../..
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      VISRA_MODE: ${VISRA_MODE:-production}
+      VISRA_PORT: "8080"
+      DATABASE_URL: postgres://visra:${POSTGRES_PASSWORD}@postgres:5432/visra
+      DATABASE_READONLY_URL: postgres://visra:${POSTGRES_PASSWORD}@postgres:5432/visra
+      VISRA_TOKEN_SIGNING_KEY: ${VISRA_TOKEN_SIGNING_KEY:?Set VISRA_TOKEN_SIGNING_KEY in .env}
+    ports:
+      - "8080:8080"
+    command: ["node", "dist/src/main.js", "--role=server"]
+
+volumes:
+  visra_pg:
