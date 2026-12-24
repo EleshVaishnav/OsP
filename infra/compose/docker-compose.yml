@@ -1,4 +1,4 @@
-# Minimal 2-container reference topology: core + postgres (zero ES/RabbitMQ/Redis/CubeStore).
+# Minimal 2-container reference topology: Visra + PostgreSQL 17 (separate write & SELECT-only roles).
 services:
   postgres:
     image: postgres:17-alpine
@@ -6,9 +6,14 @@ services:
       POSTGRES_DB: visra
       POSTGRES_USER: visra
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_RO_PASSWORD: ${POSTGRES_RO_PASSWORD:?Set POSTGRES_RO_PASSWORD in .env}
     volumes:
       - visra_pg:/var/lib/postgresql/data
       - ../../migrations/001_visra_core.sql:/docker-entrypoint-initdb.d/001_visra_core.sql:ro
+      - ../../migrations/002_visra_approvals.sql:/docker-entrypoint-initdb.d/002_visra_approvals.sql:ro
+      - ../../migrations/003_visra_ontology_data.sql:/docker-entrypoint-initdb.d/003_visra_ontology_data.sql:ro
+      - ../../migrations/004_visra_aip_sessions.sql:/docker-entrypoint-initdb.d/004_visra_aip_sessions.sql:ro
+      - ./init-ro-role.sh:/docker-entrypoint-initdb.d/005_init_ro_role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U visra -d visra"]
       interval: 5s
@@ -24,8 +29,15 @@ services:
       VISRA_MODE: ${VISRA_MODE:-production}
       VISRA_PORT: "8080"
       DATABASE_URL: postgres://visra:${POSTGRES_PASSWORD}@postgres:5432/visra
-      DATABASE_READONLY_URL: postgres://visra:${POSTGRES_PASSWORD}@postgres:5432/visra
+      DATABASE_READONLY_URL: postgres://visra_ro:${POSTGRES_RO_PASSWORD}@postgres:5432/visra
       VISRA_TOKEN_SIGNING_KEY: ${VISRA_TOKEN_SIGNING_KEY:?Set VISRA_TOKEN_SIGNING_KEY in .env}
+      VISRA_CONTRACT_MODULE: ${VISRA_CONTRACT_MODULE:?Set VISRA_CONTRACT_MODULE to your compiled bundle path inside the container}
+      VISRA_CONNECTOR_ALLOWED_ORIGINS: ${VISRA_CONNECTOR_ALLOWED_ORIGINS:-}
+      VISRA_AIP_PROVIDER: ${VISRA_AIP_PROVIDER:-}
+      VISRA_AIP_API_KEY: ${VISRA_AIP_API_KEY:-}
+      VISRA_AIP_MODEL: ${VISRA_AIP_MODEL:-}
+      VISRA_AIP_BASE_URL: ${VISRA_AIP_BASE_URL:-}
+      VISRA_AIP_ALLOWED_ORIGINS: ${VISRA_AIP_ALLOWED_ORIGINS:-}
     ports:
       - "8080:8080"
     command: ["node", "dist/src/main.js", "--role=server"]

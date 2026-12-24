@@ -116,7 +116,8 @@ test('createHttpAipClient speaks Gemini Interactions v1beta, OpenAI, Anthropic, 
       if (!body['previous_interaction_id']) {
         res.end(JSON.stringify({ id: 'int_1', steps: [{ type: 'function_call', id: 'fc_1', name: 'aggregate_objects', arguments: { objectType: 'Order', groupBy: 'status' } }] }));
       } else {
-        res.end(JSON.stringify({ id: 'int_2', output_text: 'Gemini final answer' }));
+        // Real Gemini Interactions v1beta turn-2 response shape (steps[].type === "model_output").
+        res.end(JSON.stringify({ id: 'int_2', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Gemini final answer' }] }] }));
       }
       return;
     }
@@ -338,7 +339,7 @@ test(
       const schemaBody = (await (await fetch(`${base}/api/v1/schema`, { headers: euHdr })).json()) as {
         value: { version: string; features: { aip: boolean }; aip: { provider: string; model: string } };
       };
-      assert.equal(schemaBody.value.version, '0.4.0');
+      assert.equal(schemaBody.value.version, '0.5.0');
       assert.equal(schemaBody.value.features.aip, true);
       assert.equal(schemaBody.value.aip.provider, 'gemini');
 

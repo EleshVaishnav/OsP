@@ -1379,7 +1379,7 @@ function renderAssistant() {
         meta.append(mk('span', 'mono', p.approvalId), mk('span', 'mono', `planHash: ${String(p.planHash).slice(0, 16)}...`));
         const goBtn = mk('button', 'btn small primary', 'Review in Approvals');
         goBtn.type = 'button';
-        goBtn.addEventListener('click', () => switchTab('approvals'));
+        goBtn.addEventListener('click', () => switchTab('approvals', { keepBanner: true }));
         card.append(pHead, meta, mk('pre', '', JSON.stringify(p.proposedDiff, null, 2)), goBtn);
         propWrap.append(card);
       }
@@ -1735,17 +1735,19 @@ async function refreshAll() {
   }
 }
 
-function switchTab(tab) {
+function switchTab(tab, opts = {}) {
   state.activeTab = tab;
   const meta = VIEW_META[tab] || VIEW_META.explorer;
   el('view-title').textContent = meta.title;
   el('view-subtitle').textContent = meta.subtitle;
+  if (!opts.keepBanner) clearBanner();
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === tab);
   });
   for (const name of Object.keys(VIEW_META)) {
     el(`panel-${name}`).classList.toggle('hidden', name !== tab);
   }
+  window.scrollTo(0, 0);
 }
 
 document.querySelectorAll('.nav-item').forEach((btn) => {

@@ -285,6 +285,12 @@ export function createHttpAipClient(config: AipProviderConfig): AipProviderClien
             });
           } else if (step['type'] === 'text' && typeof step['text'] === 'string') {
             textParts.push(step['text']);
+          } else if (step['type'] === 'model_output' && Array.isArray(step['content'])) {
+            for (const part of step['content'] as Record<string, unknown>[]) {
+              if (part['type'] === 'text' && typeof part['text'] === 'string') {
+                textParts.push(part['text']);
+              }
+            }
           }
         }
         const outText =

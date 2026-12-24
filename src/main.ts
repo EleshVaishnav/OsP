@@ -210,7 +210,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '0.4.0',
+            version: '0.5.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -1088,7 +1088,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.4.0' },
+            serverInfo: { name: 'visra', version: '0.5.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',

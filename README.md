@@ -2,11 +2,24 @@
 
 > *"An open-source, Postgres-backed operational ontology & Foundry-style data/action engine—fail-closed, auditable, zero toy stubs."*
 
-**Status:** **`v0.4.0`** — All 4 stages of the Foundry + AIP roadmap are live on TypeScript / Node 24+ + PostgreSQL 17. See [`ROADMAP.md`](ROADMAP.md) (Gotham surveillance & Apollo fleet-ops stay out of scope).
+**Status:** **`v0.5.0`** — Production-hardened release of all 4 Foundry + AIP stages on TypeScript / Node 24+ + PostgreSQL 17. See [`docs/quickstart.md`](docs/quickstart.md) to deploy in minutes and [`ROADMAP.md`](ROADMAP.md) for scope (Gotham surveillance & Apollo fleet-ops stay out of scope).
 - **Stage 1 (`v0.1.1`):** Journal-first atomic Postgres ledger, `FOR UPDATE` write fences, separate `visra`/`visra_ro` roles, HMAC-SHA256 auth & revocation, action-side taint gate, durable four-eyes approvals, Zone 1 → Zone 2 staging/promotion, SSRF-guarded HTTP adapter, bounded MCP stdio, minimal Operator Console (`/ui`).
 - **Stage 2 (`v0.2.0`):** Persistent Ontology Link Graph (`create`, real `delete`, forward/reverse, visibility-scoped multi-hop BFS), RFC-4180 CSV & SSRF-guarded REST JSON connectors (`ds_*` tables), safe read-only SQL Pipeline Engine (zero `exec()`), visibility-scoped Lineage DAG (`source → dataset → pipeline → dataset`), and live 12-way Postgres write-fence race verification.
 - **Stage 3 (`v0.3.0`):** Full Foundry Workspace UI at `/ui` (strict CSP, zero `innerHTML`, zero `localStorage`, zero inline styles/scripts, zero Chrome DevTools a11y warnings): **Explorer** (filter + inspector + responsive SVG BFS graph), **Actions** (schema-driven governed forms), **Pipelines** (CSV/REST ingest, SQL pipelines, preview, runs, human-readable SVG Lineage DAG), **Analytics** (visibility-scoped `GROUP BY COUNT` + SVG bar chart), plus unified **Approvals**, **Frozen queue**, **Staging**, and **Audit log**.
 - **Stage 4 (`v0.4.0`):** Multi-provider AIP (AI Agent Layer) with zero extra SDK bloat (`gemini` Interactions API v1beta, `openai`, `anthropic`, and local `ollama`), SSRF-guarded base URLs, visibility-scoped bounded read tools, exact `planHash` action proposals routed exclusively to **Approvals** (never direct writes), durable `visra_aip_runs` history, and the **Assistant** tab in `/ui`.
+- **Release Polish (`v0.5.0`):** Full 4-migration `docker-compose.yml` with automatic least-privilege `visra_ro` bootstrap (`init-ro-role.sh`), updated `.env.example`, Node 24-native CI actions (`checkout@v7` / `setup-node@v7`), tab-switch banner/scroll polish, quickstart domain bundle guide, and verified workspace screenshots.
+
+## Workspace Preview
+
+| Explorer & Multi-Hop BFS Graph | Pipelines & Lineage DAG |
+|---|---|
+| ![Visra Explorer and BFS relationship graph](docs/assets/explorer.png) | ![Visra Pipelines and SVG lineage DAG](docs/assets/pipelines.png) |
+
+| Analytics (Read-Only Aggregations) | Assistant (AIP + Queued Approval Proposals) |
+|---|---|
+| ![Visra Analytics bar chart](docs/assets/analytics.png) | ![Visra AIP Assistant with tool trace and approval proposal](docs/assets/assistant.png) |
+
+*(Start in 5 minutes: see [`docs/quickstart.md`](docs/quickstart.md) for PostgreSQL setup, a complete `VISRA_CONTRACT_MODULE` example, and `docker compose` usage.)*
 
 *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
@@ -83,6 +96,8 @@ npm test
 | Path | Purpose |
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 6-layer architecture, Action Ledger state machine, invariants `I1`–`I8`, non-goals, and collapsed Day-1 layout |
+| [`docs/quickstart.md`](docs/quickstart.md) | Step-by-step PostgreSQL 17 setup, `VISRA_CONTRACT_MODULE` domain bundle guide, `docker compose`, and AIP config |
+| [`ROADMAP.md`](ROADMAP.md) | Stages 1–4 Foundry + AIP roadmap status |
 | [`SECURITY.md`](SECURITY.md) | Threat model, fail-closed guarantees, taint-gate boundary, and explicit security non-goals |
 | [`docs/adr/`](docs/adr/) | Locked Architecture Decision Records (`0001`–`0004`) |
 | [`docs/rfc/0001-operational-ontology-hardening-rfc.md`](docs/rfc/0001-operational-ontology-hardening-rfc.md) | Ready-to-post 7-day RFC draft for `gura105/operational-ontology` |
