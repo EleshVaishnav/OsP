@@ -402,6 +402,12 @@ input:focus, select:focus, textarea:focus {
   gap: 14px;
 }
 
+.stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .muted {
   color: var(--muted);
   font-size: 12px;

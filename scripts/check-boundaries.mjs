@@ -23,6 +23,7 @@ const ALLOWED_IMPORTS = {
   ledger: new Set(['contract', 'policy', 'taint', 'adapters']),
   ontology: new Set(['contract', 'policy', 'ledger']),
   pipelines: new Set(['contract', 'policy', 'query', 'ledger']),
+  aip: new Set(['contract', 'policy', 'query', 'adapters', 'ledger', 'ontology', 'pipelines']),
   loader: new Set(['contract', 'policy', 'adapters', 'ledger']),
   main: new Set([
     'contract',
@@ -33,6 +34,7 @@ const ALLOWED_IMPORTS = {
     'ledger',
     'ontology',
     'pipelines',
+    'aip',
     'adapters',
     'export',
     'loader',

@@ -25,6 +25,10 @@ const VIEW_META = {
     title: 'Analytics',
     subtitle: 'Count and compare visible object or dataset groups using the read-only role.',
   },
+  assistant: {
+    title: 'Assistant',
+    subtitle: 'Investigate visible ontology data with bounded tools and queue human-reviewed action proposals.',
+  },
   approvals: {
     title: 'Approvals',
     subtitle: 'Review tainted or high-impact proposals bound to their exact plan hash.',
@@ -66,6 +70,9 @@ const state = {
   analyticsTarget: '',
   analyticsColumn: '',
   analyticsData: null,
+  aipRuns: [],
+  aipActiveRun: null,
+  aipPending: false,
   approvals: [],
   reconcile: [],
   staging: [],
@@ -1279,7 +1286,171 @@ function renderAnalytics() {
 }
 
 /* ================================================================
-   5. GOVERNANCE (Approvals, Frozen Queue, Staging, Audit Log)
+   5. ASSISTANT (AIP — Bounded Ontology Agent + Approval Queue)
+   ================================================================ */
+function renderAssistant() {
+  const panel = el('panel-assistant');
+  const aipEnabled = Boolean(state.schema?.features?.aip);
+  const aipInfo = state.schema?.aip;
+
+  const composerSheet = mk('div', 'sheet stack');
+  const head = mk('div', 'sheet-head');
+  head.append(
+    mk('div', 'sheet-title', 'Ask Visra AIP'),
+    aipEnabled && aipInfo
+      ? mk('span', 'pill ok', `${aipInfo.provider} / ${aipInfo.model}`)
+      : mk('span', 'pill warn', 'Not configured'),
+  );
+  composerSheet.append(head);
+
+  if (!aipEnabled) {
+    composerSheet.append(
+      mk(
+        'div',
+        'note-box',
+        'Set VISRA_AIP_PROVIDER (gemini, openai, anthropic, or ollama) and VISRA_AIP_API_KEY (remote providers) to enable live investigations. Every proposal still routes through Approvals with exact planHash verification.',
+      ),
+    );
+    panel.replaceChildren(composerSheet);
+    return;
+  }
+
+  const promptIn = mk('textarea');
+  promptIn.placeholder = 'Example: Summarize pending orders and propose canceling O-EU-2 for stockout.';
+  const submitBtn = mk('button', 'btn primary', state.aipPending ? 'Investigating...' : 'Run investigation');
+  submitBtn.type = 'button';
+  submitBtn.disabled = state.aipPending;
+  submitBtn.addEventListener('click', async () => {
+    const prompt = promptIn.value.trim();
+    if (!prompt) {
+      showBanner('Enter a question or investigation prompt first.', 'err');
+      return;
+    }
+    state.aipPending = true;
+    clearBanner();
+    renderAssistant();
+    try {
+      const run = await api('/api/v1/aip/ask', {
+        method: 'POST',
+        body: JSON.stringify({ prompt }),
+      });
+      state.aipActiveRun = run;
+      showBanner(`Investigation completed (${run.steps.length} tool call(s), ${run.proposals.length} proposal(s))`, 'ok');
+      await Promise.all([refreshAipRuns(), refreshGovernance()]);
+    } catch (e) {
+      showBanner(e.message, 'err');
+    } finally {
+      state.aipPending = false;
+      renderAssistant();
+    }
+  });
+
+  composerSheet.append(
+    mkField('aip-prompt', 'Investigation prompt', promptIn),
+    mk('div', 'note-box', 'Read tools run strictly under your Bearer token markings. The assistant cannot execute external writes directly; proposed actions always enter Approvals as PENDING.'),
+  );
+  const actionsRow = mk('div', 'btn-row');
+  actionsRow.append(submitBtn);
+  composerSheet.append(actionsRow);
+
+  const nodes = [composerSheet];
+
+  if (state.aipActiveRun) {
+    const run = state.aipActiveRun;
+    const answerSheet = mk('div', 'sheet stack');
+    const aHead = mk('div', 'sheet-head');
+    aHead.append(
+      mk('div', 'sheet-title', 'Answer'),
+      mk('span', 'pill info', `${run.provider} / ${run.model}`),
+    );
+    answerSheet.append(aHead, mk('div', '', run.answer));
+
+    if (run.proposals && run.proposals.length > 0) {
+      const propWrap = mk('div', 'stack-sm');
+      propWrap.append(mk('div', 'sheet-title', 'Queued action proposals'));
+      for (const p of run.proposals) {
+        const card = mk('div', 'sheet');
+        const pHead = mk('div', 'sheet-head');
+        pHead.append(
+          mk('div', 'sheet-title', `${p.actionName} (${p.entityType}:${p.entityId})`),
+          mk('span', 'pill warn', p.status),
+        );
+        const meta = mk('div', 'meta-row');
+        meta.append(mk('span', 'mono', p.approvalId), mk('span', 'mono', `planHash: ${String(p.planHash).slice(0, 16)}...`));
+        const goBtn = mk('button', 'btn small primary', 'Review in Approvals');
+        goBtn.type = 'button';
+        goBtn.addEventListener('click', () => switchTab('approvals'));
+        card.append(pHead, meta, mk('pre', '', JSON.stringify(p.proposedDiff, null, 2)), goBtn);
+        propWrap.append(card);
+      }
+      answerSheet.append(propWrap);
+    }
+
+    if (run.steps && run.steps.length > 0) {
+      const tHead = mk('div', 'sheet-title', 'Tool trace');
+      const wrap = mk('div', 'table-wrap');
+      const tbl = mk('table');
+      const thead = mk('thead');
+      const hr = mk('tr');
+      for (const h of ['Step', 'Tool', 'Status', 'Summary']) hr.append(mk('th', '', h));
+      thead.append(hr);
+      const tbody = mk('tbody');
+      for (const s of run.steps) {
+        const tr = mk('tr');
+        tr.append(mk('td', '', s.step), mk('td', 'mono', s.tool));
+        const stTd = mk('td');
+        stTd.append(mk('span', `pill ${s.ok ? 'ok' : 'danger'}`, s.ok ? 'OK' : 'Refused'));
+        tr.append(stTd, mk('td', '', s.summary));
+        tbody.append(tr);
+      }
+      tbl.append(thead, tbody);
+      wrap.append(tbl);
+      answerSheet.append(tHead, wrap);
+    }
+
+    nodes.push(answerSheet);
+  }
+
+  const histSheet = mk('div', 'sheet');
+  const hHead = mk('div', 'sheet-head');
+  hHead.append(mk('div', 'sheet-title', 'Recent investigations'));
+  histSheet.append(hHead);
+  if (state.aipRuns.length === 0) {
+    histSheet.append(mk('div', 'empty-note', 'No investigations recorded yet.'));
+  } else {
+    const wrap = mk('div', 'table-wrap');
+    const tbl = mk('table');
+    const thead = mk('thead');
+    const hr = mk('tr');
+    for (const h of ['Time', 'Prompt', 'Tools', 'Proposals']) hr.append(mk('th', '', h));
+    thead.append(hr);
+    const tbody = mk('tbody');
+    for (const r of state.aipRuns) {
+      const tr = mk('tr', 'clickable');
+      if (state.aipActiveRun && state.aipActiveRun.runId === r.runId) tr.classList.add('selected');
+      tr.append(
+        mk('td', 'mono', String(r.createdAtIso).slice(0, 19)),
+        mk('td', '', String(r.prompt).slice(0, 72)),
+        mk('td', '', (r.steps || []).length),
+        mk('td', '', (r.proposals || []).length),
+      );
+      tr.addEventListener('click', () => {
+        state.aipActiveRun = r;
+        renderAssistant();
+      });
+      tbody.append(tr);
+    }
+    tbl.append(thead, tbody);
+    wrap.append(tbl);
+    histSheet.append(wrap);
+  }
+  nodes.push(histSheet);
+
+  panel.replaceChildren(...nodes);
+}
+
+/* ================================================================
+   6. GOVERNANCE (Approvals, Frozen Queue, Staging, Audit Log)
    ================================================================ */
 function renderApprovals() {
   const panel = el('panel-approvals');
@@ -1527,6 +1698,17 @@ async function refreshPipelinesData() {
   renderAnalytics();
 }
 
+async function refreshAipRuns() {
+  if (!state.schema?.features?.aip) {
+    state.aipRuns = [];
+    renderAssistant();
+    return;
+  }
+  const runs = await api('/api/v1/aip/runs').catch(() => []);
+  state.aipRuns = runs || [];
+  renderAssistant();
+}
+
 async function refreshAll() {
   if (!state.token) return;
   try {
@@ -1543,9 +1725,11 @@ async function refreshAll() {
       state.selectedType ? runObjectSearch() : Promise.resolve(),
       refreshGovernance(),
       refreshPipelinesData(),
+      refreshAipRuns(),
     ]);
     renderActions();
     renderAnalytics();
+    renderAssistant();
   } catch (e) {
     showBanner(e.message, 'err');
   }
@@ -1596,6 +1780,9 @@ el('disconnect-btn').addEventListener('click', () => {
   state.runs = [];
   state.lineage = { nodes: [], edges: [] };
   state.analyticsData = null;
+  state.aipRuns = [];
+  state.aipActiveRun = null;
+  state.aipPending = false;
   state.actionResult = null;
   el('actor-pill').classList.add('hidden');
   el('workspace').classList.add('hidden');

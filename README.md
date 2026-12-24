@@ -2,10 +2,11 @@
 
 > *"An open-source, Postgres-backed operational ontology & Foundry-style data/action engine—fail-closed, auditable, zero toy stubs."*
 
-**Status:** **`v0.3.0`** — Stages 1–3 live on TypeScript / Node 24+ + PostgreSQL 17. See [`ROADMAP.md`](ROADMAP.md) for the full Foundry + AIP roadmap (Gotham surveillance & Apollo fleet-ops stay out of scope).
+**Status:** **`v0.4.0`** — All 4 stages of the Foundry + AIP roadmap are live on TypeScript / Node 24+ + PostgreSQL 17. See [`ROADMAP.md`](ROADMAP.md) (Gotham surveillance & Apollo fleet-ops stay out of scope).
 - **Stage 1 (`v0.1.1`):** Journal-first atomic Postgres ledger, `FOR UPDATE` write fences, separate `visra`/`visra_ro` roles, HMAC-SHA256 auth & revocation, action-side taint gate, durable four-eyes approvals, Zone 1 → Zone 2 staging/promotion, SSRF-guarded HTTP adapter, bounded MCP stdio, minimal Operator Console (`/ui`).
 - **Stage 2 (`v0.2.0`):** Persistent Ontology Link Graph (`create`, real `delete`, forward/reverse, visibility-scoped multi-hop BFS), RFC-4180 CSV & SSRF-guarded REST JSON connectors (`ds_*` tables), safe read-only SQL Pipeline Engine (zero `exec()`), visibility-scoped Lineage DAG (`source → dataset → pipeline → dataset`), and live 12-way Postgres write-fence race verification.
 - **Stage 3 (`v0.3.0`):** Full Foundry Workspace UI at `/ui` (strict CSP, zero `innerHTML`, zero `localStorage`, zero inline styles/scripts, zero Chrome DevTools a11y warnings): **Explorer** (filter + inspector + responsive SVG BFS graph), **Actions** (schema-driven governed forms), **Pipelines** (CSV/REST ingest, SQL pipelines, preview, runs, human-readable SVG Lineage DAG), **Analytics** (visibility-scoped `GROUP BY COUNT` + SVG bar chart), plus unified **Approvals**, **Frozen queue**, **Staging**, and **Audit log**.
+- **Stage 4 (`v0.4.0`):** Multi-provider AIP (AI Agent Layer) with zero extra SDK bloat (`gemini` Interactions API v1beta, `openai`, `anthropic`, and local `ollama`), SSRF-guarded base URLs, visibility-scoped bounded read tools, exact `planHash` action proposals routed exclusively to **Approvals** (never direct writes), durable `visra_aip_runs` history, and the **Assistant** tab in `/ui`.
 
 *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
@@ -48,6 +49,20 @@ VISRA_CONTRACT_MODULE=<file> npm run start:reconciler  # Read-only reconciler lo
 | `POST /api/v1/datasets/:name/aggregate` | Visibility-scoped `GROUP BY COUNT` over datasets (max 25 buckets) |
 | `GET /api/v1/pipelines` | List visible SQL pipelines |
 | `GET /api/v1/pipeline-runs` | List visible pipeline run history (`?pipelineId=...&limit=30`) |
+
+### Stage 4 AIP (AI Agent Layer) Endpoints & Configuration
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/aip/ask` | Run a bounded (`<= 5` steps) visibility-scoped investigation; proposals enter `Approvals` as `PENDING` with exact `planHash` (`503` if unconfigured) |
+| `GET /api/v1/aip/runs` | List persisted investigation runs visible to the caller (`?limit=20`) |
+
+Optional environment variables to enable Stage 4 (all unset by default — fail-closed):
+- `VISRA_AIP_PROVIDER`: `gemini` | `openai` | `anthropic` | `ollama`
+- `VISRA_AIP_API_KEY`: required for `gemini`, `openai`, and `anthropic`
+- `VISRA_AIP_MODEL`: optional override (defaults: `gemini-3.8-flash`, `gpt-4.1-mini`, `claude-sonnet-4-20250514`, `llama3.2`)
+- `VISRA_AIP_BASE_URL`: optional override (`https://` required unless origin appears in `VISRA_AIP_ALLOWED_ORIGINS`)
+- `VISRA_AIP_ALLOWED_ORIGINS`: comma-separated `http://` allowlist (e.g. `http://127.0.0.1:11434` for local Ollama)
 
 ### Live PostgreSQL 17 Tests
 

@@ -28,6 +28,7 @@ import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.j
 import { PgApprovalStore } from './ledger/approvals.js';
 import { PgOntologyGraph } from './ontology/graph.js';
 import { PgPipelineEngine } from './pipelines/index.js';
+import { createHttpAipClient, resolveAipConfigFromEnv, VisraAipEngine } from './aip/index.js';
 import { PgStagingStore } from './staging/pg-staging.js';
 import { exportContractIr } from './export/index.js';
 import { loadDomainBundleFromPath, type ValidatedDomainBundle } from './loader.js';
@@ -45,6 +46,7 @@ export interface VisraServerContext {
   readonly approvals?: PgApprovalStore;
   readonly graph?: PgOntologyGraph;
   readonly pipelines?: PgPipelineEngine;
+  readonly aip?: VisraAipEngine;
   readonly connectorAllowedOrigins?: readonly string[];
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
   readonly actionTypes: ReadonlyMap<string, ActionTypeDef>;
@@ -208,7 +210,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '0.3.0',
+            version: '0.4.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -218,10 +220,12 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
             objectTypes,
             actionTypes,
             connectorAllowedOriginsCount: (ctx.connectorAllowedOrigins ?? []).length,
+            ...(ctx.aip ? { aip: ctx.aip.getProviderInfo() } : {}),
             features: {
               graph: Boolean(ctx.graph),
               pipelines: Boolean(ctx.pipelines),
               approvals: Boolean(ctx.approvals),
+              aip: Boolean(ctx.aip),
             },
           },
         });
@@ -856,6 +860,39 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // Stage 4: POST /api/v1/aip/ask
+      if (method === 'POST' && url.pathname === '/api/v1/aip/ask') {
+        if (!ctx.aip) {
+          sendJson(
+            res,
+            503,
+            err('MISSING_POLICY', 'AIP is not configured. Set VISRA_AIP_PROVIDER (and VISRA_AIP_API_KEY for remote providers).'),
+          );
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const prompt = typeof body['prompt'] === 'string' ? body['prompt'] : '';
+        const run = await ctx.aip.runInvestigation({ prompt, token });
+        sendJson(res, run.ok ? 200 : statusForRefusal(run.error.code), run);
+        return;
+      }
+
+      // Stage 4: GET /api/v1/aip/runs
+      if (method === 'GET' && url.pathname === '/api/v1/aip/runs') {
+        if (!ctx.aip) {
+          sendJson(res, 200, { ok: true, value: [] });
+          return;
+        }
+        const limitRaw = url.searchParams.get('limit');
+        const runs = await ctx.aip.listRuns(token, limitRaw !== null ? Number(limitRaw) : 20);
+        sendJson(res, 200, { ok: true, value: runs });
+        return;
+      }
+
       // POST /api/v1/tokens/revoke
       if (method === 'POST' && url.pathname === '/api/v1/tokens/revoke') {
         if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
@@ -977,6 +1014,25 @@ async function createRuntimeFromEnv(): Promise<{
     readOnlyPool,
     policies: bundle.policies,
   });
+  const aipCfgRes = resolveAipConfigFromEnv(process.env);
+  if (!aipCfgRes.ok) {
+    console.error(`Startup aborted (fail-closed): ${aipCfgRes.error.code}: ${aipCfgRes.error.message}`);
+    process.exit(1);
+  }
+  const aip = aipCfgRes.value
+    ? new VisraAipEngine({
+        providerClient: createHttpAipClient(aipCfgRes.value),
+        ledger,
+        approvals,
+        graph,
+        pipelines,
+        objectTypes: bundle.objectTypes,
+        actionTypes: bundle.actionTypes,
+        policies: bundle.policies,
+        writePool: txWritePool,
+        readOnlyPool,
+      })
+    : undefined;
   const connectorAllowedOrigins = (process.env['VISRA_CONNECTOR_ALLOWED_ORIGINS'] ?? '')
     .split(',')
     .map((s) => s.trim())
@@ -987,6 +1043,7 @@ async function createRuntimeFromEnv(): Promise<{
     approvals,
     graph,
     pipelines,
+    ...(aip ? { aip } : {}),
     connectorAllowedOrigins,
     objectTypes: bundle.objectTypes,
     actionTypes: bundle.actionTypes,
@@ -1031,7 +1088,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.3.0' },
+            serverInfo: { name: 'visra', version: '0.4.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',
