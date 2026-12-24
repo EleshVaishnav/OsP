@@ -26,6 +26,8 @@ import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from '.
 import { buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
 import { PgApprovalStore } from './ledger/approvals.js';
+import { PgOntologyGraph } from './ontology/graph.js';
+import { PgPipelineEngine } from './pipelines/index.js';
 import { PgStagingStore } from './staging/pg-staging.js';
 import { exportContractIr } from './export/index.js';
 import { loadDomainBundleFromPath, type ValidatedDomainBundle } from './loader.js';
@@ -41,6 +43,9 @@ export interface VisraServerContext {
   readonly ledger: PgLedgerStore;
   readonly staging: PgStagingStore;
   readonly approvals?: PgApprovalStore;
+  readonly graph?: PgOntologyGraph;
+  readonly pipelines?: PgPipelineEngine;
+  readonly connectorAllowedOrigins?: readonly string[];
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
   readonly actionTypes: ReadonlyMap<string, ActionTypeDef>;
   readonly policies: VisibilityPolicyRegistry;
@@ -505,6 +510,182 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // Stage 2: POST /api/v1/ontology/links
+      if (method === 'POST' && url.pathname === '/api/v1/ontology/links' && ctx.graph) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const created = await ctx.graph.createLink({
+          linkName: typeof body['linkName'] === 'string' ? body['linkName'] : '',
+          fromType: typeof body['fromType'] === 'string' ? body['fromType'] : '',
+          fromId: typeof body['fromId'] === 'string' ? body['fromId'] : '',
+          toType: typeof body['toType'] === 'string' ? body['toType'] : '',
+          toId: typeof body['toId'] === 'string' ? body['toId'] : '',
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          token,
+        });
+        sendJson(res, created.ok ? 201 : statusForRefusal(created.error.code), created);
+        return;
+      }
+
+      // Stage 2: DELETE /api/v1/ontology/links
+      if (method === 'DELETE' && url.pathname === '/api/v1/ontology/links' && ctx.graph) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const deleted = await ctx.graph.deleteLink({
+          linkName: typeof body['linkName'] === 'string' ? body['linkName'] : '',
+          fromType: typeof body['fromType'] === 'string' ? body['fromType'] : '',
+          fromId: typeof body['fromId'] === 'string' ? body['fromId'] : '',
+          toType: typeof body['toType'] === 'string' ? body['toType'] : '',
+          toId: typeof body['toId'] === 'string' ? body['toId'] : '',
+          token,
+        });
+        sendJson(res, deleted.ok ? 200 : statusForRefusal(deleted.error.code), deleted);
+        return;
+      }
+
+      // Stage 2: GET /api/v1/ontology/objects/:type/:pk/links/:linkName
+      if (
+        method === 'GET' &&
+        segments.length === 8 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'ontology' &&
+        segments[3] === 'objects' &&
+        segments[6] === 'links' &&
+        ctx.graph
+      ) {
+        const dirParam = url.searchParams.get('direction');
+        const direction = dirParam === 'reverse' ? 'reverse' : 'forward';
+        const limitRaw = url.searchParams.get('limit');
+        const limitNum = limitRaw !== null ? Number(limitRaw) : undefined;
+        const traversed = await ctx.graph.traverseSingleHop({
+          entityType: decodeURIComponent(segments[4] ?? ''),
+          entityId: decodeURIComponent(segments[5] ?? ''),
+          linkName: decodeURIComponent(segments[7] ?? ''),
+          direction,
+          token,
+          ...(limitNum !== undefined ? { limit: limitNum } : {}),
+        });
+        sendJson(res, traversed.ok ? 200 : statusForRefusal(traversed.error.code), traversed);
+        return;
+      }
+
+      // Stage 2: POST /api/v1/ontology/traverse
+      if (method === 'POST' && url.pathname === '/api/v1/ontology/traverse' && ctx.graph) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const allowedLinkNames = Array.isArray(body['allowedLinkNames'])
+          ? body['allowedLinkNames'].filter((s): s is string => typeof s === 'string')
+          : undefined;
+        const bfs = await ctx.graph.bfsTraverse({
+          startType: typeof body['startType'] === 'string' ? body['startType'] : '',
+          startId: typeof body['startId'] === 'string' ? body['startId'] : '',
+          ...(typeof body['maxDepth'] === 'number' ? { maxDepth: body['maxDepth'] } : {}),
+          ...(typeof body['maxNodes'] === 'number' ? { maxNodes: body['maxNodes'] } : {}),
+          ...(allowedLinkNames ? { allowedLinkNames } : {}),
+          token,
+        });
+        sendJson(res, bfs.ok ? 200 : statusForRefusal(bfs.error.code), bfs);
+        return;
+      }
+
+      // Stage 2: POST /api/v1/connectors/csv
+      if (method === 'POST' && url.pathname === '/api/v1/connectors/csv' && ctx.pipelines) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const ingested = await ctx.pipelines.ingestCsv({
+          datasetName: typeof body['datasetName'] === 'string' ? body['datasetName'] : '',
+          csvText: typeof body['csvText'] === 'string' ? body['csvText'] : '',
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          token,
+        });
+        sendJson(res, ingested.ok ? 201 : statusForRefusal(ingested.error.code), ingested);
+        return;
+      }
+
+      // Stage 2: POST /api/v1/connectors/rest (SSRF-guarded via VISRA_CONNECTOR_ALLOWED_ORIGINS)
+      if (method === 'POST' && url.pathname === '/api/v1/connectors/rest' && ctx.pipelines) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const ingested = await ctx.pipelines.ingestRestJson({
+          datasetName: typeof body['datasetName'] === 'string' ? body['datasetName'] : '',
+          url: typeof body['url'] === 'string' ? body['url'] : '',
+          allowedOrigins: ctx.connectorAllowedOrigins ?? [],
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          ...(typeof body['timeoutMs'] === 'number' ? { timeoutMs: body['timeoutMs'] } : {}),
+          token,
+        });
+        sendJson(res, ingested.ok ? 201 : statusForRefusal(ingested.error.code), ingested);
+        return;
+      }
+
+      // Stage 2: GET /api/v1/datasets
+      if (method === 'GET' && url.pathname === '/api/v1/datasets' && ctx.pipelines) {
+        const items = await ctx.pipelines.listDatasets(token);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // Stage 2: POST /api/v1/pipelines
+      if (method === 'POST' && url.pathname === '/api/v1/pipelines' && ctx.pipelines) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const inputDatasets = Array.isArray(body['inputDatasets'])
+          ? body['inputDatasets'].filter((s): s is string => typeof s === 'string')
+          : [];
+        const created = await ctx.pipelines.createPipeline({
+          name: typeof body['name'] === 'string' ? body['name'] : '',
+          inputDatasets,
+          outputDatasetName: typeof body['outputDatasetName'] === 'string' ? body['outputDatasetName'] : '',
+          selectSql: typeof body['selectSql'] === 'string' ? body['selectSql'] : '',
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          token,
+        });
+        sendJson(res, created.ok ? 201 : statusForRefusal(created.error.code), created);
+        return;
+      }
+
+      // Stage 2: POST /api/v1/pipelines/:id/run
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'pipelines' &&
+        segments[4] === 'run' &&
+        ctx.pipelines
+      ) {
+        const pipelineId = decodeURIComponent(segments[3] ?? '');
+        const run = await ctx.pipelines.runPipeline({ pipelineId, token });
+        sendJson(res, run.ok ? 200 : statusForRefusal(run.error.code), run);
+        return;
+      }
+
+      // Stage 2: GET /api/v1/lineage
+      if (method === 'GET' && url.pathname === '/api/v1/lineage' && ctx.pipelines) {
+        const lineage = await ctx.pipelines.getLineageGraph(token);
+        sendJson(res, 200, { ok: true, value: lineage });
+        return;
+      }
+
       // POST /api/v1/tokens/revoke
       if (method === 'POST' && url.pathname === '/api/v1/tokens/revoke') {
         if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
@@ -616,10 +797,27 @@ async function createRuntimeFromEnv(): Promise<{
     readOnlyPool,
     policies: bundle.policies,
   });
+  const graph = new PgOntologyGraph({
+    writePool: txWritePool,
+    readOnlyPool,
+    policies: bundle.policies,
+  });
+  const pipelines = new PgPipelineEngine({
+    writePool: txWritePool,
+    readOnlyPool,
+    policies: bundle.policies,
+  });
+  const connectorAllowedOrigins = (process.env['VISRA_CONNECTOR_ALLOWED_ORIGINS'] ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   const ctx: VisraServerContext = {
     ledger,
     staging,
     approvals,
+    graph,
+    pipelines,
+    connectorAllowedOrigins,
     objectTypes: bundle.objectTypes,
     actionTypes: bundle.actionTypes,
     policies: bundle.policies,
@@ -663,7 +861,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.1.0' },
+            serverInfo: { name: 'visra', version: '0.2.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',

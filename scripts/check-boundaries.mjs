@@ -21,8 +21,22 @@ const ALLOWED_IMPORTS = {
   adapters: new Set(['contract', 'policy']),
   export: new Set(['contract']),
   ledger: new Set(['contract', 'policy', 'taint', 'adapters']),
+  ontology: new Set(['contract', 'policy', 'ledger']),
+  pipelines: new Set(['contract', 'policy', 'query', 'ledger']),
   loader: new Set(['contract', 'policy', 'adapters', 'ledger']),
-  main: new Set(['contract', 'policy', 'taint', 'staging', 'query', 'ledger', 'adapters', 'export', 'loader']),
+  main: new Set([
+    'contract',
+    'policy',
+    'taint',
+    'staging',
+    'query',
+    'ledger',
+    'ontology',
+    'pipelines',
+    'adapters',
+    'export',
+    'loader',
+  ]),
 };
 
 const errors = [];

@@ -1,6 +1,6 @@
 {
   "name": "visra",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations.",
   "license": "Apache-2.0",
   "type": "module",
@@ -14,7 +14,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:boundaries": "node scripts/check-boundaries.mjs",
-    "test": "npm run check:boundaries && npm run build && node --test dist/tests/*.test.js",
+    "test": "npm run check:boundaries && npm run build && node --test --test-concurrency=1 dist/tests/*.test.js",
     "start": "node dist/src/main.js --role=server",
     "start:mcp": "node dist/src/main.js --role=mcp",
     "start:reconciler": "node dist/src/main.js --role=reconciler",

@@ -1,15 +1,19 @@
 # Visra
 
-> *"A Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations—not a Palantir clone, query engine, or read-side inference boundary."*
+> *"An open-source, Postgres-backed operational ontology & Foundry-style data/action engine—fail-closed, auditable, zero toy stubs."*
 
-**Status:** Standalone TypeScript / Node 24+ + Postgres backend (`src/` enforces `I1`–`I8` with acyclic modules, HMAC-SHA256 token verification, durable Postgres ledger/staging stores, HTTP API, bounded MCP stdio, reconciler loop, and CLI). *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
+**Status:** **`v0.2.0`** — Stages 1–2 live on TypeScript / Node 24+ + PostgreSQL 17. See [`ROADMAP.md`](ROADMAP.md) for the full Foundry + AIP roadmap (Gotham surveillance & Apollo fleet-ops stay out of scope).
+- **Stage 1 (`v0.1.1`):** Journal-first atomic Postgres ledger, `FOR UPDATE` write fences, separate `visra`/`visra_ro` roles, HMAC-SHA256 auth & revocation, action-side taint gate, durable four-eyes approvals, Zone 1 → Zone 2 staging/promotion, SSRF-guarded HTTP adapter, bounded MCP stdio, minimal Operator Console (`/ui`).
+- **Stage 2 (`v0.2.0`):** Persistent Ontology Link Graph (`create`, real `delete`, forward/reverse, visibility-scoped multi-hop BFS), RFC-4180 CSV & SSRF-guarded REST JSON connectors (`ds_*` tables), safe read-only SQL Pipeline Engine (zero `exec()`), visibility-scoped Lineage DAG (`source → dataset → pipeline → dataset`), and live 12-way Postgres write-fence race verification.
+
+*(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
 ## Commands
 
 ```bash
 npm install
 npm test                                    # Boundary check + strict TypeScript build + full test suite
-npm run cli -- migrate                      # Apply migrations/001_visra_core.sql to DATABASE_URL
+npm run cli -- migrate                      # Apply all sorted migrations/*.sql to DATABASE_URL
 npm run cli -- export-ir --contract=<file>  # Emit SQL DDL + JSON Schema + LossReport (add --allow-lossy if closures exist)
 npm run cli -- mint-token --actor=user:ops --roles=ops --ttl-seconds=3600 --attr=region=EU
 npm run cli -- revoke-token <tokenId> <reason>
@@ -17,6 +21,21 @@ VISRA_CONTRACT_MODULE=<file> npm start      # HTTP API server + Operator Console
 npm run start:mcp                           # Bounded MCP stdio (requires VISRA_MCP_TOKEN)
 VISRA_CONTRACT_MODULE=<file> npm run start:reconciler  # Read-only reconciler loop
 ```
+
+### Stage 2 HTTP Endpoints (Authenticated Bearer Token)
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/ontology/links` | Persist a visibility-marked link between two objects |
+| `DELETE /api/v1/ontology/links` | Permanently delete a link (returns `404` if missing or hidden) |
+| `GET /api/v1/ontology/objects/:type/:pk/links/:linkName` | Single-hop traversal (`?direction=forward\|reverse&limit=50`) |
+| `POST /api/v1/ontology/traverse` | Bounded visibility-scoped multi-hop BFS (`maxDepth <= 4`, `maxNodes <= 200`) |
+| `POST /api/v1/connectors/csv` | Ingest RFC-4180 CSV into an atomic `ds_*` Postgres table |
+| `POST /api/v1/connectors/rest` | SSRF-guarded REST JSON array connector (requires `VISRA_CONNECTOR_ALLOWED_ORIGINS`) |
+| `GET /api/v1/datasets` | List visible materialized datasets |
+| `POST /api/v1/pipelines` | Register a safe read-only `SELECT`/`WITH` SQL pipeline |
+| `POST /api/v1/pipelines/:id/run` | Materialize pipeline output atomically and record run history |
+| `GET /api/v1/lineage` | Visibility-scoped `source → dataset → pipeline → dataset` lineage DAG |
 
 ### Live PostgreSQL 17 Tests
 
