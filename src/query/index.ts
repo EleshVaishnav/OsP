@@ -47,6 +47,52 @@ export interface BuiltBoundedQuery {
   readonly appliedLimit: number;
 }
 
+export const MAX_AGGREGATE_BUCKETS = 25;
+
+export interface BoundedAggregateResult {
+  readonly sql: string;
+  readonly totalSql: string;
+  readonly params: readonly JsonPrimitive[];
+  readonly totalParams: readonly JsonPrimitive[];
+  readonly groupByField: string;
+}
+
+/**
+ * Visibility-scoped GROUP BY COUNT aggregation (I4: visibility compiled FIRST before grouping).
+ * Missing token/policy compiles to FALSE so unauthorized rows are never counted.
+ */
+export function buildBoundedAggregateSql(
+  objectDef: ObjectTypeDef,
+  visibilityPolicy: PredicateExpr | undefined,
+  token: DelegatedToken | undefined,
+  groupByField: string,
+  maxBuckets = MAX_AGGREGATE_BUCKETS,
+): Result<BoundedAggregateResult> {
+  if (!isValidIdentifier(objectDef.backingTable)) {
+    return err('INVALID_IDENTIFIER', `Invalid backingTable "${objectDef.backingTable}"`);
+  }
+  const allowedCols = new Set(Object.keys(objectDef.fields));
+  if (!isValidIdentifier(groupByField) || !allowedCols.has(groupByField)) {
+    return err('INVALID_IDENTIFIER', `groupBy field "${groupByField}" is not allowlisted`);
+  }
+  if (!Number.isInteger(maxBuckets) || maxBuckets < 1 || maxBuckets > MAX_AGGREGATE_BUCKETS) {
+    return err('QUERY_LIMIT_EXCEEDED', `maxBuckets must be between 1 and ${MAX_AGGREGATE_BUCKETS}`);
+  }
+  const vis = compilePredicateToSql(visibilityPolicy, token, allowedCols, 1);
+  if (!vis.ok) return vis;
+  const totalParams = [...vis.value.params];
+  const params = [...vis.value.params, maxBuckets];
+  const limitPlaceholder = `$${params.length}`;
+  const quotedCol = `"${groupByField}"`;
+  return ok({
+    sql: `SELECT COALESCE(${quotedCol}::text, '(null)') AS "bucket", COUNT(*) AS "count" FROM "${objectDef.backingTable}" WHERE (${vis.value.sql}) GROUP BY ${quotedCol} ORDER BY COUNT(*) DESC, "bucket" ASC LIMIT ${limitPlaceholder}`,
+    totalSql: `SELECT COUNT(*) AS "total_count" FROM "${objectDef.backingTable}" WHERE (${vis.value.sql})`,
+    params,
+    totalParams,
+    groupByField,
+  });
+}
+
 export function buildBoundedSelectSql(
   objectDef: ObjectTypeDef,
   visibilityPolicy: PredicateExpr | undefined,

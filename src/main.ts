@@ -23,7 +23,7 @@ import {
 } from './contract/index.js';
 import { evaluatePredicateOnRow, type DelegatedToken, type VisibilityPolicyRegistry } from './policy/index.js';
 import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from './policy/token.js';
-import { buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
+import { buildBoundedAggregateSql, buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
 import { PgApprovalStore } from './ledger/approvals.js';
 import { PgOntologyGraph } from './ontology/graph.js';
@@ -174,6 +174,60 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
       }
       const token: DelegatedToken = verified.value;
 
+      // GET /api/v1/schema (Workspace discovery: actor metadata + registered Object/Action definitions)
+      if (method === 'GET' && url.pathname === '/api/v1/schema') {
+        const objectTypes = Array.from(ctx.objectTypes.values()).map((ot) => ({
+          typeName: ot.typeName,
+          primaryKey: ot.primaryKey,
+          markingFields: ot.markingFields,
+          fields: Object.values(ot.fields).map((f) => ({
+            name: f.name,
+            type: f.type,
+            ownership: f.ownership,
+            nullable: f.nullable,
+            required: f.required,
+            isPrimaryKey: f.isPrimaryKey === true,
+            ...(f.enumValues ? { enumValues: f.enumValues } : {}),
+          })),
+        }));
+        const actionTypes = Array.from(ctx.actionTypes.values()).map((at) => ({
+          actionName: at.actionName,
+          targetType: at.targetType,
+          targetParam: at.targetParam,
+          adapterTier: at.adapterTier,
+          impact: at.impact,
+          requiredRoles: at.requiredRoles,
+          params: Object.values(at.params).map((p) => ({
+            name: p.name,
+            type: p.type,
+            nullable: p.nullable,
+            required: p.required,
+            ...(p.enumValues ? { enumValues: p.enumValues } : {}),
+          })),
+        }));
+        sendJson(res, 200, {
+          ok: true,
+          value: {
+            version: '0.3.0',
+            actor: {
+              actorId: token.actorId,
+              roles: token.roles,
+              attributes: token.attributes,
+              expiresAtIso: token.expiresAtIso,
+            },
+            objectTypes,
+            actionTypes,
+            connectorAllowedOriginsCount: (ctx.connectorAllowedOrigins ?? []).length,
+            features: {
+              graph: Boolean(ctx.graph),
+              pipelines: Boolean(ctx.pipelines),
+              approvals: Boolean(ctx.approvals),
+            },
+          },
+        });
+        return;
+      }
+
       // GET /api/v1/objects/:type/:pk
       if (
         method === 'GET' &&
@@ -242,6 +296,55 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
             items: page,
             hasMore,
             totalVisibleCount: Number(countRows[0]?.total_count ?? 0),
+          },
+        });
+        return;
+      }
+
+      // POST /api/v1/objects/:type/aggregate (visibility-scoped GROUP BY COUNT)
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'objects' &&
+        segments[4] === 'aggregate'
+      ) {
+        const entityType = decodeURIComponent(segments[3] ?? '');
+        const objectDef = ctx.objectTypes.get(entityType);
+        if (!objectDef) {
+          sendJson(res, 404, err('TARGET_NOT_FOUND', `Object type "${entityType}" not found`));
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const groupByField = typeof body['groupBy'] === 'string' ? body['groupBy'] : '';
+        const policy = ctx.policies.getPolicy(entityType, token);
+        const built = buildBoundedAggregateSql(
+          objectDef,
+          policy,
+          token,
+          groupByField,
+          typeof body['maxBuckets'] === 'number' ? body['maxBuckets'] : undefined,
+        );
+        if (!built.ok) {
+          sendJson(res, statusForRefusal(built.error.code), built);
+          return;
+        }
+        const [bucketRows, totalRows] = await Promise.all([
+          ctx.ledger.runSafeReadQuery<{ bucket: string; count: string | number }>(built.value.sql, built.value.params),
+          ctx.ledger.runSafeReadQuery<{ total_count: string | number }>(built.value.totalSql, built.value.totalParams),
+        ]);
+        sendJson(res, 200, {
+          ok: true,
+          value: {
+            entityType,
+            groupBy: groupByField,
+            totalVisibleCount: Number(totalRows[0]?.total_count ?? 0),
+            buckets: bucketRows.map((r) => ({ bucket: String(r.bucket), count: Number(r.count) })),
           },
         });
         return;
@@ -634,9 +737,76 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
-      // Stage 2: GET /api/v1/datasets
+      // Stage 2/3: GET /api/v1/datasets
       if (method === 'GET' && url.pathname === '/api/v1/datasets' && ctx.pipelines) {
         const items = await ctx.pipelines.listDatasets(token);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // Stage 3: GET /api/v1/datasets/:name/rows
+      if (
+        method === 'GET' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'datasets' &&
+        segments[4] === 'rows' &&
+        ctx.pipelines
+      ) {
+        const datasetName = decodeURIComponent(segments[3] ?? '');
+        const limitRaw = url.searchParams.get('limit');
+        const preview = await ctx.pipelines.previewDatasetRows({
+          datasetName,
+          token,
+          ...(limitRaw !== null ? { limit: Number(limitRaw) } : {}),
+        });
+        sendJson(res, preview.ok ? 200 : statusForRefusal(preview.error.code), preview);
+        return;
+      }
+
+      // Stage 3: POST /api/v1/datasets/:name/aggregate
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'datasets' &&
+        segments[4] === 'aggregate' &&
+        ctx.pipelines
+      ) {
+        const datasetName = decodeURIComponent(segments[3] ?? '');
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const agg = await ctx.pipelines.aggregateDataset({
+          datasetName,
+          groupByColumn: typeof body['groupBy'] === 'string' ? body['groupBy'] : '',
+          token,
+          ...(typeof body['maxBuckets'] === 'number' ? { maxBuckets: body['maxBuckets'] } : {}),
+        });
+        sendJson(res, agg.ok ? 200 : statusForRefusal(agg.error.code), agg);
+        return;
+      }
+
+      // Stage 3: GET /api/v1/pipelines
+      if (method === 'GET' && url.pathname === '/api/v1/pipelines' && ctx.pipelines) {
+        const items = await ctx.pipelines.listPipelines(token);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // Stage 3: GET /api/v1/pipeline-runs
+      if (method === 'GET' && url.pathname === '/api/v1/pipeline-runs' && ctx.pipelines) {
+        const pipelineId = url.searchParams.get('pipelineId') ?? undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const items = await ctx.pipelines.listPipelineRuns(
+          token,
+          pipelineId,
+          limitRaw !== null ? Number(limitRaw) : 30,
+        );
         sendJson(res, 200, { ok: true, value: items });
         return;
       }
@@ -861,7 +1031,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.2.0' },
+            serverInfo: { name: 'visra', version: '0.3.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',

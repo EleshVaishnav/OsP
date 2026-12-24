@@ -2,9 +2,10 @@
 
 > *"An open-source, Postgres-backed operational ontology & Foundry-style data/action engine—fail-closed, auditable, zero toy stubs."*
 
-**Status:** **`v0.2.0`** — Stages 1–2 live on TypeScript / Node 24+ + PostgreSQL 17. See [`ROADMAP.md`](ROADMAP.md) for the full Foundry + AIP roadmap (Gotham surveillance & Apollo fleet-ops stay out of scope).
+**Status:** **`v0.3.0`** — Stages 1–3 live on TypeScript / Node 24+ + PostgreSQL 17. See [`ROADMAP.md`](ROADMAP.md) for the full Foundry + AIP roadmap (Gotham surveillance & Apollo fleet-ops stay out of scope).
 - **Stage 1 (`v0.1.1`):** Journal-first atomic Postgres ledger, `FOR UPDATE` write fences, separate `visra`/`visra_ro` roles, HMAC-SHA256 auth & revocation, action-side taint gate, durable four-eyes approvals, Zone 1 → Zone 2 staging/promotion, SSRF-guarded HTTP adapter, bounded MCP stdio, minimal Operator Console (`/ui`).
 - **Stage 2 (`v0.2.0`):** Persistent Ontology Link Graph (`create`, real `delete`, forward/reverse, visibility-scoped multi-hop BFS), RFC-4180 CSV & SSRF-guarded REST JSON connectors (`ds_*` tables), safe read-only SQL Pipeline Engine (zero `exec()`), visibility-scoped Lineage DAG (`source → dataset → pipeline → dataset`), and live 12-way Postgres write-fence race verification.
+- **Stage 3 (`v0.3.0`):** Full Foundry Workspace UI at `/ui` (strict CSP, zero `innerHTML`, zero `localStorage`, zero inline styles/scripts, zero Chrome DevTools a11y warnings): **Explorer** (filter + inspector + responsive SVG BFS graph), **Actions** (schema-driven governed forms), **Pipelines** (CSV/REST ingest, SQL pipelines, preview, runs, human-readable SVG Lineage DAG), **Analytics** (visibility-scoped `GROUP BY COUNT` + SVG bar chart), plus unified **Approvals**, **Frozen queue**, **Staging**, and **Audit log**.
 
 *(Upstream RFC in `docs/rfc/` is archived/skipped per updated [ADR-0004](docs/adr/0004-repo-strategy-rfc-then-single-package.md).)*
 
@@ -36,6 +37,17 @@ VISRA_CONTRACT_MODULE=<file> npm run start:reconciler  # Read-only reconciler lo
 | `POST /api/v1/pipelines` | Register a safe read-only `SELECT`/`WITH` SQL pipeline |
 | `POST /api/v1/pipelines/:id/run` | Materialize pipeline output atomically and record run history |
 | `GET /api/v1/lineage` | Visibility-scoped `source → dataset → pipeline → dataset` lineage DAG |
+
+### Stage 3 Workspace & Analytics Endpoints (Authenticated Bearer Token)
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/v1/schema` | Active actor identity + registered object types, action types, and feature flags |
+| `POST /api/v1/objects/:type/aggregate` | Pre-grouped visibility-scoped `GROUP BY COUNT` over objects (max 25 buckets) |
+| `GET /api/v1/datasets/:name/rows` | Visibility-scoped read-only dataset preview (`?limit=25`, max 50) |
+| `POST /api/v1/datasets/:name/aggregate` | Visibility-scoped `GROUP BY COUNT` over datasets (max 25 buckets) |
+| `GET /api/v1/pipelines` | List visible SQL pipelines |
+| `GET /api/v1/pipeline-runs` | List visible pipeline run history (`?pipelineId=...&limit=30`) |
 
 ### Live PostgreSQL 17 Tests
 

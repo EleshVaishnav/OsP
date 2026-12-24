@@ -809,4 +809,150 @@ export class PgPipelineEngine {
       });
     return { nodes: Array.from(nodeMap.values()), edges };
   }
+
+  public async listPipelines(token: DelegatedToken | undefined): Promise<readonly PipelineRecord[]> {
+    if (!token) return [];
+    const res = await this.readOnlyPool.query<{
+      pipeline_id: string;
+      name: string;
+      input_datasets: readonly string[];
+      output_dataset_name: string;
+      output_table: string;
+      select_sql: string;
+      visibility_markings: Readonly<Record<string, JsonValue>>;
+      created_by: string;
+    }>(`SELECT * FROM "visra_pipelines" ORDER BY "updated_at" DESC LIMIT 100`);
+    return res.rows
+      .filter((r) => this.canSeeMarkings(token, r.visibility_markings))
+      .map((r) => ({
+        pipelineId: r.pipeline_id,
+        name: r.name,
+        inputDatasets: r.input_datasets,
+        outputDatasetName: r.output_dataset_name,
+        outputTable: r.output_table,
+        selectSql: r.select_sql,
+        visibilityMarkings: r.visibility_markings,
+        createdBy: r.created_by,
+      }));
+  }
+
+  public async listPipelineRuns(
+    token: DelegatedToken | undefined,
+    pipelineId?: string,
+    limit = 30,
+  ): Promise<readonly PipelineRunRecord[]> {
+    if (!token) return [];
+    const visible = await this.listPipelines(token);
+    const visibleIds = new Set(visible.map((p) => p.pipelineId));
+    if (visibleIds.size === 0) return [];
+    if (pipelineId && !visibleIds.has(pipelineId)) return [];
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const targetIds = pipelineId ? [pipelineId] : Array.from(visibleIds);
+    const res = await this.readOnlyPool.query<{
+      run_id: string;
+      pipeline_id: string;
+      status: 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+      rows_written: number;
+      error_message: string | null;
+      triggered_by: string;
+      started_at: string | Date;
+      finished_at: string | Date | null;
+    }>(
+      `SELECT * FROM "visra_pipeline_runs"
+       WHERE "pipeline_id" = ANY($1::text[])
+       ORDER BY "started_at" DESC
+       LIMIT $2`,
+      [targetIds, safeLimit],
+    );
+    return res.rows.map((r) => ({
+      runId: r.run_id,
+      pipelineId: r.pipeline_id,
+      status: r.status,
+      rowsWritten: r.rows_written,
+      errorMessage: r.error_message,
+      triggeredBy: r.triggered_by,
+      startedAtIso: r.started_at instanceof Date ? r.started_at.toISOString() : String(r.started_at),
+      finishedAtIso: r.finished_at
+        ? r.finished_at instanceof Date
+          ? r.finished_at.toISOString()
+          : String(r.finished_at)
+        : null,
+    }));
+  }
+
+  public async previewDatasetRows(args: {
+    readonly datasetName: string;
+    readonly token: DelegatedToken | undefined;
+    readonly limit?: number;
+  }): Promise<Result<{ readonly schema: readonly string[]; readonly rows: readonly Readonly<Record<string, JsonValue>>[]; readonly totalRows: number }>> {
+    if (!args.token) return err('UNAUTHORIZED', 'Missing principal token (fail-closed)');
+    const safeLimit = args.limit ?? 25;
+    if (!Number.isInteger(safeLimit) || safeLimit < 1 || safeLimit > 50) {
+      return err('QUERY_LIMIT_EXCEEDED', 'limit must be an integer between 1 and 50');
+    }
+    const dsRes = await this.readOnlyPool.query<{
+      backing_table: string;
+      schema_json: readonly string[];
+      row_count: number;
+      visibility_markings: Readonly<Record<string, JsonValue>>;
+    }>(`SELECT "backing_table", "schema_json", "row_count", "visibility_markings" FROM "visra_datasets" WHERE "name" = $1 LIMIT 1`, [
+      args.datasetName,
+    ]);
+    const ds = dsRes.rows[0];
+    if (!ds || !this.canSeeMarkings(args.token, ds.visibility_markings)) {
+      return err('TARGET_NOT_FOUND', `Dataset "${args.datasetName}" not found`);
+    }
+    if (!isValidIdentifier(ds.backing_table)) {
+      return err('INVALID_IDENTIFIER', `Invalid backing table "${ds.backing_table}"`);
+    }
+    const rowsRes = await this.readOnlyPool.query<Readonly<Record<string, JsonValue>>>(
+      `SELECT * FROM "${ds.backing_table}" LIMIT $1`,
+      [safeLimit],
+    );
+    return ok({ schema: ds.schema_json, rows: rowsRes.rows, totalRows: ds.row_count });
+  }
+
+  public async aggregateDataset(args: {
+    readonly datasetName: string;
+    readonly groupByColumn: string;
+    readonly token: DelegatedToken | undefined;
+    readonly maxBuckets?: number;
+  }): Promise<Result<{ readonly column: string; readonly totalRows: number; readonly buckets: readonly { readonly bucket: string; readonly count: number }[] }>> {
+    if (!args.token) return err('UNAUTHORIZED', 'Missing principal token (fail-closed)');
+    const maxBuckets = args.maxBuckets ?? 25;
+    if (!Number.isInteger(maxBuckets) || maxBuckets < 1 || maxBuckets > 25) {
+      return err('QUERY_LIMIT_EXCEEDED', 'maxBuckets must be between 1 and 25');
+    }
+    const dsRes = await this.readOnlyPool.query<{
+      backing_table: string;
+      schema_json: readonly string[];
+      row_count: number;
+      visibility_markings: Readonly<Record<string, JsonValue>>;
+    }>(`SELECT "backing_table", "schema_json", "row_count", "visibility_markings" FROM "visra_datasets" WHERE "name" = $1 LIMIT 1`, [
+      args.datasetName,
+    ]);
+    const ds = dsRes.rows[0];
+    if (!ds || !this.canSeeMarkings(args.token, ds.visibility_markings)) {
+      return err('TARGET_NOT_FOUND', `Dataset "${args.datasetName}" not found`);
+    }
+    if (!isValidIdentifier(ds.backing_table) || !isValidIdentifier(args.groupByColumn)) {
+      return err('INVALID_IDENTIFIER', 'Invalid backing table or groupByColumn');
+    }
+    if (!ds.schema_json.includes(args.groupByColumn)) {
+      return err('INVALID_IDENTIFIER', `Column "${args.groupByColumn}" is not in dataset "${args.datasetName}"`);
+    }
+    const res = await this.readOnlyPool.query<{ bucket: string; count: string | number }>(
+      `SELECT COALESCE("${args.groupByColumn}"::text, '(null)') AS "bucket", COUNT(*) AS "count"
+       FROM "${ds.backing_table}"
+       GROUP BY "${args.groupByColumn}"
+       ORDER BY COUNT(*) DESC, "bucket" ASC
+       LIMIT $1`,
+      [maxBuckets],
+    );
+    return ok({
+      column: args.groupByColumn,
+      totalRows: ds.row_count,
+      buckets: res.rows.map((r) => ({ bucket: String(r.bucket), count: Number(r.count) })),
+    });
+  }
 }
