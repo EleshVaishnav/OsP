@@ -13,7 +13,7 @@
       <span>VISRA</span>
       <span class="tag">Operator Console</span>
     </div>
-    <div class="auth-bar">
+    <form id="auth-form" class="auth-bar" autocomplete="off">
       <input
         id="token-input"
         type="password"
@@ -21,9 +21,9 @@
         autocomplete="off"
         spellcheck="false"
       />
-      <button id="connect-btn" class="btn primary" type="button">Connect</button>
+      <button id="connect-btn" class="btn primary" type="submit">Connect</button>
       <button id="disconnect-btn" class="btn ghost hidden" type="button">Clear Token</button>
-    </div>
+    </form>
   </header>
 
   <main class="shell">

@@ -143,6 +143,12 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      if (method === 'GET' && url.pathname === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
       // Health check (only unauthenticated endpoint).
       if (method === 'GET' && url.pathname === '/health') {
         const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;

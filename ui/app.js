@@ -293,7 +293,8 @@ document.querySelectorAll('.tab').forEach((btn) => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
-el('connect-btn').addEventListener('click', async () => {
+el('auth-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
   const value = el('token-input').value.trim();
   if (!value) {
     showBanner('Paste a signed Bearer token first.', 'err');
