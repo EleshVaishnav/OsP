@@ -56,6 +56,12 @@ const state = {
   searchTotal: 0,
   selectedRow: null,
   bfsResult: null,
+  bfsCenter: null,
+  filterField: '',
+  filterOp: 'eq',
+  filterValue: '',
+  filterLimit: 50,
+  savedViews: [],
   singleHopLinks: [],
   lastLinkName: '',
   selectedAction: '',
@@ -286,13 +292,56 @@ function buildBfsGraphSvg(result, startType, startId) {
     const p = pos.get(`${n.entityType}\0${n.entityId}`);
     if (!p) continue;
     const isCenter = n.entityType === startType && n.entityId === startId;
-    const g = mkSvg('g', { class: `bfs-node ${isCenter ? 'center' : 'peer'}` });
+    const g = mkSvg('g', {
+      class: `bfs-node ${isCenter ? 'center' : 'peer clickable'}`,
+      ...(isCenter ? {} : { role: 'button', tabindex: '0', 'aria-label': `Pivot graph to ${n.entityType}:${n.entityId}` }),
+    });
+    const title = mkSvg('title');
+    title.textContent = isCenter ? `${n.entityType}:${n.entityId} (current focus)` : `Click to pivot graph to ${n.entityType}:${n.entityId}`;
+    g.append(title);
     g.append(mkSvg('rect', { x: p.x, y: p.y, width: nodeW, height: nodeH, rx: 6 }));
     const t1 = mkSvg('text', { x: p.x + 10, y: p.y + 18, class: 'node-text' });
     t1.textContent = n.entityType;
     const t2 = mkSvg('text', { x: p.x + 10, y: p.y + 34, class: 'node-subtext' });
     t2.textContent = String(n.entityId).slice(0, 18);
     g.append(t1, t2);
+    if (!isCenter && state.schema?.features?.graph) {
+      const pivot = async () => {
+        try {
+          clearBanner();
+          const depthEl = el('bfs-depth');
+          const depthVal = depthEl ? Number(depthEl.value) || 2 : 2;
+          state.bfsCenter = { entityType: n.entityType, entityId: String(n.entityId) };
+          state.bfsResult = await api('/api/v1/ontology/traverse', {
+            method: 'POST',
+            body: JSON.stringify({
+              startType: n.entityType,
+              startId: String(n.entityId),
+              maxDepth: depthVal,
+              maxNodes: 50,
+            }),
+          });
+          if (n.entityType === state.selectedType) {
+            const curDef = findObjectDef(state.selectedType);
+            const foundRow = curDef
+              ? state.searchRows.find((r) => String(r[curDef.primaryKey]) === String(n.entityId))
+              : null;
+            if (foundRow) state.selectedRow = foundRow;
+          }
+          showBanner(`Graph pivoted to ${n.entityType}:${n.entityId}`, 'ok');
+          renderExplorer();
+        } catch (err2) {
+          showBanner(err2.message, 'err');
+        }
+      };
+      g.addEventListener('click', pivot);
+      g.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          void pivot();
+        }
+      });
+    }
     svg.append(g);
   }
 
@@ -349,6 +398,7 @@ function renderExplorer() {
   for (const f of fields) {
     const opt = mk('option', '', f.name);
     opt.value = f.name;
+    if (f.name === state.filterField) opt.selected = true;
     fieldSelect.append(opt);
   }
 
@@ -359,6 +409,7 @@ function renderExplorer() {
   for (const op of ['eq', 'neq', 'gt', 'gte', 'lt', 'lte']) {
     const opt = mk('option', '', op);
     opt.value = op;
+    if (op === state.filterOp) opt.selected = true;
     opSelect.append(opt);
   }
 
@@ -366,6 +417,7 @@ function renderExplorer() {
   valInput.id = 'explorer-filter-value';
   valInput.name = 'explorer-filter-value';
   valInput.type = 'text';
+  valInput.value = state.filterValue;
   valInput.placeholder = 'Filter value';
   valInput.setAttribute('aria-label', 'Filter value');
 
@@ -375,19 +427,23 @@ function renderExplorer() {
   limitInput.type = 'number';
   limitInput.min = '1';
   limitInput.max = '100';
-  limitInput.value = '50';
+  limitInput.value = String(state.filterLimit || 50);
   limitInput.setAttribute('aria-label', 'Row limit');
 
   const searchBtn = mk('button', 'btn primary', 'Search');
   searchBtn.type = 'button';
   searchBtn.addEventListener('click', async () => {
+    state.filterField = fieldSelect.value;
+    state.filterOp = opSelect.value;
+    state.filterValue = valInput.value;
+    state.filterLimit = Math.max(1, Math.min(100, Number(limitInput.value) || 50));
     const filters = [];
-    if (fieldSelect.value && valInput.value !== '') {
-      filters.push({ field: fieldSelect.value, op: opSelect.value, value: valInput.value });
+    if (state.filterField && state.filterValue !== '') {
+      filters.push({ field: state.filterField, op: state.filterOp, value: state.filterValue });
     }
     try {
       clearBanner();
-      await runObjectSearch({ filters, limit: Math.max(1, Math.min(100, Number(limitInput.value) || 50)) });
+      await runObjectSearch({ filters, limit: state.filterLimit });
     } catch (e) {
       showBanner(e.message, 'err');
     }
@@ -395,6 +451,87 @@ function renderExplorer() {
 
   toolbar.append(typeSelect, fieldSelect, opSelect, valInput, limitInput, searchBtn, mk('span', 'spacer'), mk('span', 'muted', `${state.searchTotal} visible`));
   filterSheet.append(toolbar);
+
+  if (state.schema?.features?.views) {
+    const viewBar = mk('div', 'saved-bar');
+    const saveName = mk('input');
+    saveName.id = 'explorer-view-name';
+    saveName.name = 'explorer-view-name';
+    saveName.type = 'text';
+    saveName.placeholder = 'Save current filter as view...';
+    saveName.setAttribute('aria-label', 'Explorer saved view name');
+    const saveBtn = mk('button', 'btn small', 'Save view');
+    saveBtn.type = 'button';
+    saveBtn.addEventListener('click', async () => {
+      const name = saveName.value.trim();
+      if (!name) {
+        showBanner('Enter a name for this saved view first.', 'err');
+        return;
+      }
+      try {
+        await api('/api/v1/views', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            kind: 'explorer',
+            config: {
+              objectType: state.selectedType,
+              field: fieldSelect.value,
+              op: opSelect.value,
+              value: valInput.value,
+              limit: Math.max(1, Math.min(100, Number(limitInput.value) || 50)),
+            },
+            visibilityMarkings: parseJsonInput(defaultMarkingsJson(), {}),
+          }),
+        });
+        showBanner(`Saved Explorer view "${name}"`, 'ok');
+        await refreshSavedViews();
+      } catch (e) {
+        showBanner(e.message, 'err');
+      }
+    });
+    const chips = mk('div', 'chip-list');
+    for (const v of state.savedViews.filter((sv) => sv.kind === 'explorer')) {
+      const chip = mk('div', 'view-chip');
+      const loadBtn = mk('button', 'chip-load', v.name);
+      loadBtn.type = 'button';
+      loadBtn.addEventListener('click', async () => {
+        const cfg = v.config || {};
+        state.selectedType = String(cfg.objectType || state.selectedType);
+        state.filterField = String(cfg.field || '');
+        state.filterOp = String(cfg.op || 'eq');
+        state.filterValue = String(cfg.value || '');
+        state.filterLimit = Number(cfg.limit || 50);
+        state.selectedRow = null;
+        state.bfsResult = null;
+        state.bfsCenter = null;
+        const filters = state.filterField && state.filterValue !== ''
+          ? [{ field: state.filterField, op: state.filterOp, value: state.filterValue }]
+          : [];
+        try {
+          await runObjectSearch({ filters, limit: state.filterLimit });
+          showBanner(`Loaded view "${v.name}"`, 'ok');
+        } catch (e) {
+          showBanner(e.message, 'err');
+        }
+      });
+      const delBtn = mk('button', 'chip-del', '×');
+      delBtn.type = 'button';
+      delBtn.setAttribute('aria-label', `Delete saved view ${v.name}`);
+      delBtn.addEventListener('click', async () => {
+        try {
+          await api(`/api/v1/views/${encodeURIComponent(v.viewId)}`, { method: 'DELETE' });
+          await refreshSavedViews();
+        } catch (e) {
+          showBanner(e.message, 'err');
+        }
+      });
+      chip.append(loadBtn, delBtn);
+      chips.append(chip);
+    }
+    viewBar.append(saveName, saveBtn, chips);
+    filterSheet.append(viewBar);
+  }
 
   // Split view: table + inspector
   const split = mk('div', 'split-grid');
@@ -436,6 +573,7 @@ function renderExplorer() {
       tr.addEventListener('click', () => {
         state.selectedRow = row;
         state.bfsResult = null;
+        state.bfsCenter = null;
         state.singleHopLinks = [];
         renderExplorer();
       });
@@ -511,7 +649,10 @@ function renderExplorer() {
       bfsHead.append(bfsTools);
       bfsBox.append(bfsHead);
       if (state.bfsResult) {
-        bfsBox.append(buildBfsGraphSvg(state.bfsResult, ot.typeName, pkVal));
+        const focusType = state.bfsCenter ? state.bfsCenter.entityType : ot.typeName;
+        const focusId = state.bfsCenter ? state.bfsCenter.entityId : pkVal;
+        bfsBox.append(buildBfsGraphSvg(state.bfsResult, focusType, focusId));
+        bfsBox.append(mk('div', 'muted', 'Tip: click any neighboring node to pivot the relationship graph.'));
         const edgeList = state.bfsResult.edges || [];
         if (edgeList.length > 0) {
           const tblWrap = mk('div', 'table-wrap');
@@ -863,8 +1004,8 @@ function renderPipelines() {
   const ingestHead = mk('div', 'sheet-head');
   ingestHead.append(mk('div', 'sheet-title', 'Ingest data'));
   const seg = mk('div', 'seg-tabs');
-  for (const mode of ['csv', 'rest']) {
-    const b = mk('button', `seg-btn ${state.ingestMode === mode ? 'active' : ''}`, mode === 'csv' ? 'CSV' : 'REST JSON');
+  for (const [mode, label] of [['csv', 'CSV'], ['rest', 'REST JSON'], ['postgres', 'Postgres']]) {
+    const b = mk('button', `seg-btn ${state.ingestMode === mode ? 'active' : ''}`, label);
     b.type = 'button';
     b.addEventListener('click', () => {
       state.ingestMode = mode;
@@ -881,13 +1022,19 @@ function renderPipelines() {
   if (state.ingestMode === 'csv') {
     ingestBodyIn.placeholder = 'order_id,status,amount\nO-1,pending,120';
     ingestBodyIn.className = 'mono';
-  } else {
+  } else if (state.ingestMode === 'rest') {
     ingestBodyIn.type = 'url';
     ingestBodyIn.placeholder = 'https://allowlisted.example/items.json';
+  } else {
+    ingestBodyIn.type = 'text';
+    ingestBodyIn.placeholder = 'public table name (e.g. orders; visra_* blocked)';
+    ingestBodyIn.className = 'mono';
   }
   const ingestMarkIn = mk('input');
   ingestMarkIn.value = defaultMarkingsJson();
-  const ingestBtn = mk('button', 'btn primary', state.ingestMode === 'csv' ? 'Ingest CSV' : 'Fetch REST JSON');
+  const ingestBtnLabel =
+    state.ingestMode === 'csv' ? 'Ingest CSV' : state.ingestMode === 'rest' ? 'Fetch REST JSON' : 'Snapshot Postgres table';
+  const ingestBtn = mk('button', 'btn primary', ingestBtnLabel);
   ingestBtn.type = 'button';
   ingestBtn.addEventListener('click', async () => {
     try {
@@ -898,10 +1045,15 @@ function renderPipelines() {
           method: 'POST',
           body: JSON.stringify({ datasetName: dsNameIn.value.trim(), csvText: ingestBodyIn.value, visibilityMarkings: markings }),
         });
-      } else {
+      } else if (state.ingestMode === 'rest') {
         await api('/api/v1/connectors/rest', {
           method: 'POST',
           body: JSON.stringify({ datasetName: dsNameIn.value.trim(), url: ingestBodyIn.value.trim(), visibilityMarkings: markings }),
+        });
+      } else {
+        await api('/api/v1/connectors/postgres', {
+          method: 'POST',
+          body: JSON.stringify({ datasetName: dsNameIn.value.trim(), sourceTable: ingestBodyIn.value.trim(), visibilityMarkings: markings }),
         });
       }
       showBanner(`Ingested dataset ${dsNameIn.value.trim()}`, 'ok');
@@ -910,8 +1062,10 @@ function renderPipelines() {
       showBanner(e.message, 'err');
     }
   });
+  const bodyLabel =
+    state.ingestMode === 'csv' ? 'CSV content' : state.ingestMode === 'rest' ? 'Allowlisted REST URL' : 'Source Postgres table';
   const ir1 = mkField('ingest-ds-name', 'Dataset name', dsNameIn);
-  const ir2 = mkField('ingest-body', state.ingestMode === 'csv' ? 'CSV content' : 'Allowlisted REST URL', ingestBodyIn);
+  const ir2 = mkField('ingest-body', bodyLabel, ingestBodyIn);
   const ir3 = mkField('ingest-markings', 'Visibility markings JSON', ingestMarkIn);
   ingestSheet.append(ir1, ir2, ir3, ingestBtn);
 
@@ -1256,6 +1410,90 @@ function renderAnalytics() {
 
   toolbar.append(targetSel, mk('span', 'muted', 'Group by'), colSel, runBtn);
   ctrlSheet.append(toolbar);
+
+  if (state.schema?.features?.views) {
+    const viewBar = mk('div', 'saved-bar');
+    const saveName = mk('input');
+    saveName.id = 'analytics-view-name';
+    saveName.name = 'analytics-view-name';
+    saveName.type = 'text';
+    saveName.placeholder = 'Save chart config as view...';
+    saveName.setAttribute('aria-label', 'Analytics saved view name');
+    const saveBtn = mk('button', 'btn small', 'Save view');
+    saveBtn.type = 'button';
+    saveBtn.addEventListener('click', async () => {
+      const name = saveName.value.trim();
+      if (!name) {
+        showBanner('Enter a name for this saved analytics view first.', 'err');
+        return;
+      }
+      try {
+        await api('/api/v1/views', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            kind: 'analytics',
+            config: {
+              mode: state.analyticsMode,
+              target: state.analyticsTarget,
+              column: state.analyticsColumn,
+            },
+            visibilityMarkings: parseJsonInput(defaultMarkingsJson(), {}),
+          }),
+        });
+        showBanner(`Saved Analytics view "${name}"`, 'ok');
+        await refreshSavedViews();
+      } catch (e) {
+        showBanner(e.message, 'err');
+      }
+    });
+    const chips = mk('div', 'chip-list');
+    for (const v of state.savedViews.filter((sv) => sv.kind === 'analytics')) {
+      const chip = mk('div', 'view-chip');
+      const loadBtn = mk('button', 'chip-load', v.name);
+      loadBtn.type = 'button';
+      loadBtn.addEventListener('click', async () => {
+        const cfg = v.config || {};
+        state.analyticsMode = cfg.mode === 'dataset' ? 'dataset' : 'object';
+        state.analyticsTarget = String(cfg.target || '');
+        state.analyticsColumn = String(cfg.column || '');
+        try {
+          if (state.analyticsMode === 'object') {
+            const res = await api(`/api/v1/objects/${encodeURIComponent(state.analyticsTarget)}/aggregate`, {
+              method: 'POST',
+              body: JSON.stringify({ groupBy: state.analyticsColumn, maxBuckets: 25 }),
+            });
+            state.analyticsData = { total: res.totalVisibleCount, column: res.groupBy, buckets: res.buckets };
+          } else {
+            const res = await api(`/api/v1/datasets/${encodeURIComponent(state.analyticsTarget)}/aggregate`, {
+              method: 'POST',
+              body: JSON.stringify({ groupBy: state.analyticsColumn, maxBuckets: 25 }),
+            });
+            state.analyticsData = { total: res.totalRows, column: res.column, buckets: res.buckets };
+          }
+          showBanner(`Loaded view "${v.name}"`, 'ok');
+          renderAnalytics();
+        } catch (e) {
+          showBanner(e.message, 'err');
+        }
+      });
+      const delBtn = mk('button', 'chip-del', '×');
+      delBtn.type = 'button';
+      delBtn.setAttribute('aria-label', `Delete saved view ${v.name}`);
+      delBtn.addEventListener('click', async () => {
+        try {
+          await api(`/api/v1/views/${encodeURIComponent(v.viewId)}`, { method: 'DELETE' });
+          await refreshSavedViews();
+        } catch (e) {
+          showBanner(e.message, 'err');
+        }
+      });
+      chip.append(loadBtn, delBtn);
+      chips.append(chip);
+    }
+    viewBar.append(saveName, saveBtn, chips);
+    ctrlSheet.append(viewBar);
+  }
 
   const nodes = [ctrlSheet];
   if (state.analyticsData) {
@@ -1698,6 +1936,17 @@ async function refreshPipelinesData() {
   renderAnalytics();
 }
 
+async function refreshSavedViews() {
+  if (!state.schema?.features?.views) {
+    state.savedViews = [];
+    return;
+  }
+  const views = await api('/api/v1/views').catch(() => []);
+  state.savedViews = views || [];
+  renderExplorer();
+  renderAnalytics();
+}
+
 async function refreshAipRuns() {
   if (!state.schema?.features?.aip) {
     state.aipRuns = [];
@@ -1726,6 +1975,7 @@ async function refreshAll() {
       refreshGovernance(),
       refreshPipelinesData(),
       refreshAipRuns(),
+      refreshSavedViews(),
     ]);
     renderActions();
     renderAnalytics();
@@ -1777,6 +2027,8 @@ el('disconnect-btn').addEventListener('click', () => {
   state.searchRows = [];
   state.selectedRow = null;
   state.bfsResult = null;
+  state.bfsCenter = null;
+  state.savedViews = [];
   state.datasets = [];
   state.pipelines = [];
   state.runs = [];

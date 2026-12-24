@@ -28,6 +28,8 @@ import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.j
 import { PgApprovalStore } from './ledger/approvals.js';
 import { PgOntologyGraph } from './ontology/graph.js';
 import { PgPipelineEngine } from './pipelines/index.js';
+import { PgSavedViewsStore } from './views/index.js';
+import { scaffoldStarterBundle } from './scaffold/index.js';
 import { createHttpAipClient, resolveAipConfigFromEnv, VisraAipEngine } from './aip/index.js';
 import { PgStagingStore } from './staging/pg-staging.js';
 import { exportContractIr } from './export/index.js';
@@ -46,6 +48,7 @@ export interface VisraServerContext {
   readonly approvals?: PgApprovalStore;
   readonly graph?: PgOntologyGraph;
   readonly pipelines?: PgPipelineEngine;
+  readonly views?: PgSavedViewsStore;
   readonly aip?: VisraAipEngine;
   readonly connectorAllowedOrigins?: readonly string[];
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
@@ -210,7 +213,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '0.5.0',
+            version: '0.6.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -224,6 +227,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
             features: {
               graph: Boolean(ctx.graph),
               pipelines: Boolean(ctx.pipelines),
+              views: Boolean(ctx.views),
               approvals: Boolean(ctx.approvals),
               aip: Boolean(ctx.aip),
             },
@@ -741,6 +745,67 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // v0.6.0: POST /api/v1/connectors/postgres (read-only visra_ro table snapshot; blocks visra_*)
+      if (method === 'POST' && url.pathname === '/api/v1/connectors/postgres' && ctx.pipelines) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const ingested = await ctx.pipelines.ingestPostgresTable({
+          datasetName: typeof body['datasetName'] === 'string' ? body['datasetName'] : '',
+          sourceTable: typeof body['sourceTable'] === 'string' ? body['sourceTable'] : '',
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          ...(typeof body['maxRows'] === 'number' ? { maxRows: body['maxRows'] } : {}),
+          token,
+        });
+        sendJson(res, ingested.ok ? 201 : statusForRefusal(ingested.error.code), ingested);
+        return;
+      }
+
+      // v0.6.0: GET /api/v1/views
+      if (method === 'GET' && url.pathname === '/api/v1/views' && ctx.views) {
+        const kindParam = url.searchParams.get('kind');
+        const kind = kindParam === 'explorer' || kindParam === 'analytics' ? kindParam : undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const items = await ctx.views.listViews(token, kind, limitRaw !== null ? Number(limitRaw) : 50);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // v0.6.0: POST /api/v1/views
+      if (method === 'POST' && url.pathname === '/api/v1/views' && ctx.views) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const created = await ctx.views.createView({
+          name: typeof body['name'] === 'string' ? body['name'] : '',
+          kind: body['kind'] === 'analytics' ? 'analytics' : 'explorer',
+          config: (body['config'] as JsonObject) ?? {},
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          token,
+        });
+        sendJson(res, created.ok ? 201 : statusForRefusal(created.error.code), created);
+        return;
+      }
+
+      // v0.6.0: DELETE /api/v1/views/:viewId
+      if (
+        method === 'DELETE' &&
+        segments.length === 4 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'views' &&
+        ctx.views
+      ) {
+        const viewId = decodeURIComponent(segments[3] ?? '');
+        const deleted = await ctx.views.deleteView({ viewId, token });
+        sendJson(res, deleted.ok ? 200 : statusForRefusal(deleted.error.code), deleted);
+        return;
+      }
+
       // Stage 2/3: GET /api/v1/datasets
       if (method === 'GET' && url.pathname === '/api/v1/datasets' && ctx.pipelines) {
         const items = await ctx.pipelines.listDatasets(token);
@@ -1014,6 +1079,11 @@ async function createRuntimeFromEnv(): Promise<{
     readOnlyPool,
     policies: bundle.policies,
   });
+  const views = new PgSavedViewsStore({
+    writePool: txWritePool,
+    readOnlyPool,
+    policies: bundle.policies,
+  });
   const aipCfgRes = resolveAipConfigFromEnv(process.env);
   if (!aipCfgRes.ok) {
     console.error(`Startup aborted (fail-closed): ${aipCfgRes.error.code}: ${aipCfgRes.error.message}`);
@@ -1043,6 +1113,7 @@ async function createRuntimeFromEnv(): Promise<{
     approvals,
     graph,
     pipelines,
+    views,
     ...(aip ? { aip } : {}),
     connectorAllowedOrigins,
     objectTypes: bundle.objectTypes,
@@ -1088,7 +1159,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.5.0' },
+            serverInfo: { name: 'visra', version: '0.6.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',
@@ -1385,8 +1456,22 @@ async function runCli(argv: readonly string[]): Promise<void> {
     );
     return;
   }
+  if (cmd === 'init') {
+    const targetDir = argv[1] ?? './visra-domain';
+    const created = await scaffoldStarterBundle(targetDir);
+    if (!created.ok) {
+      console.error(`${created.error.code}: ${created.error.message}`);
+      process.exit(1);
+    }
+    console.log(
+      `Scaffolded starter domain workspace in ${created.value.targetDir}\n` +
+        created.value.files.map((f) => `  - ${f}`).join('\n') +
+        `\nNext: open ${path.join(created.value.targetDir, 'README.md')}`,
+    );
+    return;
+  }
   console.log(
-    'Usage: visra --role=cli <migrate | export-ir [--contract=<file>] [--allow-lossy] | mint-token --actor=<id> --roles=<r1,r2> | revoke-token <id> <reason> | reconcile-once>',
+    'Usage: visra --role=cli <init [dir] | migrate | export-ir [--contract=<file>] [--allow-lossy] | mint-token --actor=<id> --roles=<r1,r2> | revoke-token <id> <reason> | reconcile-once>',
   );
 }
 

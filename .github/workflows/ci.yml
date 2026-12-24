@@ -79,3 +79,22 @@ jobs:
 
       - name: Run boundary checks, strict build, unit tests, and live Postgres 17 integration tests
         run: npm test
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate docker-compose configuration
+        env:
+          POSTGRES_PASSWORD: ci_compose_rw_placeholder
+          POSTGRES_RO_PASSWORD: ci_compose_ro_placeholder
+          VISRA_TOKEN_SIGNING_KEY: ci-signing-key-not-for-prod-minimum-32-chars!!
+          VISRA_CONTRACT_MODULE: ./dist/domain/bundle.js
+        run: docker compose -f infra/compose/docker-compose.yml config --quiet
+
+      - name: Build production Docker image & smoke-test CLI
+        run: |
+          docker build -t visra:ci .
+          docker run --rm visra:ci node dist/src/main.js --role=cli help

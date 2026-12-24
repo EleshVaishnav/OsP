@@ -699,6 +699,67 @@ pre {
 
 .bfs-node.center rect { fill: #e8f0fe; stroke: #1657d6; stroke-width: 2; }
 .bfs-node.peer rect { fill: #ffffff; stroke: #64748b; }
+.bfs-node.clickable { cursor: pointer; }
+.bfs-node.clickable:hover rect, .bfs-node.clickable:focus rect { fill: #f0f6ff; stroke: #1657d6; stroke-width: 2; }
+.bfs-node.clickable:focus { outline: none; }
+
+.saved-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.saved-bar input {
+  width: 210px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.view-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--canvas);
+  overflow: hidden;
+}
+
+.chip-load, .chip-del {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.chip-load:hover {
+  background: var(--cobalt-soft);
+  color: var(--cobalt);
+}
+
+.chip-del {
+  border-left: 1px solid var(--hairline);
+  color: var(--muted);
+  padding: 3px 7px;
+}
+
+.chip-del:hover {
+  background: var(--rose-soft);
+  color: var(--rose);
+}
 
 .node-text {
   fill: #141923;

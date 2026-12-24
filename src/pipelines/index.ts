@@ -267,7 +267,7 @@ export class PgPipelineEngine {
   private async materializeRowsTx(args: {
     readonly sourceId: string;
     readonly sourceName: string;
-    readonly sourceKind: 'csv' | 'rest_json';
+    readonly sourceKind: 'csv' | 'rest_json' | 'postgres';
     readonly sourceConfig: JsonObject;
     readonly datasetName: string;
     readonly headers: readonly string[];
@@ -518,6 +518,81 @@ export class PgPipelineEngine {
       sourceName: parsedUrl.origin + parsedUrl.pathname,
       sourceKind: 'rest_json',
       sourceConfig: { url: parsedUrl.toString() },
+      datasetName: args.datasetName,
+      headers,
+      rows,
+      visibilityMarkings: cleanMarkings,
+      token: args.token,
+    });
+  }
+
+  /**
+   * Read-only PostgreSQL table connector (reads strictly via visra_ro, blocks internal visra_* tables).
+   */
+  public async ingestPostgresTable(args: {
+    readonly datasetName: string;
+    readonly sourceTable: string;
+    readonly visibilityMarkings: JsonObject;
+    readonly token: DelegatedToken | undefined;
+    readonly maxRows?: number;
+  }): Promise<Result<DatasetRecord>> {
+    if (!args.token) return err('UNAUTHORIZED', 'Missing principal token (fail-closed)');
+    let cleanMarkings: Readonly<Record<string, JsonValue>>;
+    try {
+      cleanMarkings = assertStorableJson(args.visibilityMarkings) as Readonly<Record<string, JsonValue>>;
+    } catch (e) {
+      return err('UNSERIALIZABLE_VALUE', e instanceof Error ? e.message : String(e));
+    }
+    if (!this.canSeeMarkings(args.token, cleanMarkings)) {
+      return err('FORBIDDEN', 'Caller lacks visibility permission for dataset markings');
+    }
+    const tableName = args.sourceTable.trim();
+    if (!isValidIdentifier(tableName)) {
+      return err('INVALID_IDENTIFIER', `Invalid sourceTable "${tableName}"`);
+    }
+    if (tableName.toLowerCase().startsWith('visra_')) {
+      return err('FORBIDDEN', 'Internal visra_* control tables cannot be ingested as datasets');
+    }
+    const rowLimit = Math.max(1, Math.min(MAX_DATASET_ROWS, Math.floor(args.maxRows ?? 10_000)));
+    const colRes = await this.readOnlyPool.query<{ column_name: string }>(
+      `SELECT "column_name" FROM "information_schema"."columns"
+       WHERE "table_schema" = 'public' AND "table_name" = $1
+       ORDER BY "ordinal_position"`,
+      [tableName],
+    );
+    if (colRes.rows.length === 0) {
+      return err('TARGET_NOT_FOUND', `Source table "${tableName}" not found in public schema`);
+    }
+    const headers: string[] = [];
+    const seen = new Set<string>();
+    for (const r of colRes.rows) {
+      const slug = sanitizeSlug(r.column_name);
+      if (!slug.ok) return slug;
+      if (seen.has(slug.value)) {
+        return err('INVALID_IDENTIFIER', `Duplicate sanitized column "${slug.value}"`);
+      }
+      seen.add(slug.value);
+      headers.push(slug.value);
+    }
+    const quotedCols = colRes.rows.map((r) => `"${r.column_name}"`).join(', ');
+    const dataRes = await this.readOnlyPool.query<Record<string, unknown>>(
+      `SELECT ${quotedCols} FROM "${tableName}" LIMIT $1`,
+      [rowLimit],
+    );
+    const rows = dataRes.rows.map((rec) =>
+      colRes.rows.map((c) => {
+        const v = rec[c.column_name];
+        if (v === null || v === undefined) return null;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v;
+        if (v instanceof Date) return v.toISOString();
+        return JSON.stringify(v);
+      }),
+    );
+    return this.materializeRowsTx({
+      sourceId: `src_pg_${tableName}`,
+      sourceName: `postgres:${tableName}`,
+      sourceKind: 'postgres',
+      sourceConfig: { sourceTable: tableName, rowLimit },
       datasetName: args.datasetName,
       headers,
       rows,
