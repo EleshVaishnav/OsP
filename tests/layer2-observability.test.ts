@@ -105,7 +105,7 @@ test('HTTP handler propagates W3C traceparent response header and emits structur
     assert.equal(res.headers.get('x-trace-id'), '4bf92f3577b34da6a3ce929d0e0e4736');
     assert.match(res.headers.get('traceparent') ?? '', /^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
     const body = (await res.json()) as { version: string };
-    assert.equal(body.version, '0.8.0');
+    assert.equal(body.version, '1.0.0');
     assert.equal(logs.length, 1);
     assert.equal(logs[0]?.['traceId'], '4bf92f3577b34da6a3ce929d0e0e4736');
     assert.equal(logs[0]?.['path'], '/healthz');
@@ -118,7 +118,7 @@ test('HTTP handler propagates W3C traceparent response header and emits structur
 test('Helm chart values enforce non-root hardened SecurityContext and zero default secrets', async () => {
   const values = await fs.readFile(path.resolve(process.cwd(), 'infra/helm/visra/values.yaml'), 'utf8');
   const chart = await fs.readFile(path.resolve(process.cwd(), 'infra/helm/visra/Chart.yaml'), 'utf8');
-  assert.match(chart, /version:\s*0\.8\.0/);
+  assert.match(chart, /version:\s*1\.0\.0/);
   assert.match(values, /runAsNonRoot:\s*true/);
   assert.match(values, /readOnlyRootFilesystem:\s*true/);
   assert.match(values, /allowPrivilegeEscalation:\s*false/);

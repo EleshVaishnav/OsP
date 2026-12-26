@@ -21,6 +21,12 @@ import {
   type VisibilityPolicyRegistry,
 } from '../policy/index.js';
 import { checkSqlPitfalls } from '../query/index.js';
+import {
+  fetchS3ObjectText,
+  parseNdjsonRecords,
+  type ObjectDataFormat,
+  type S3ConnectorConfig,
+} from '../storage/s3.js';
 import type { SqlClientLike, TxPoolLike } from '../ledger/pg-store.js';
 
 export interface DatasetRecord {
@@ -267,7 +273,7 @@ export class PgPipelineEngine {
   private async materializeRowsTx(args: {
     readonly sourceId: string;
     readonly sourceName: string;
-    readonly sourceKind: 'csv' | 'rest_json' | 'postgres';
+    readonly sourceKind: 'csv' | 'rest_json' | 'postgres' | 's3';
     readonly sourceConfig: JsonObject;
     readonly datasetName: string;
     readonly headers: readonly string[];
@@ -593,6 +599,106 @@ export class PgPipelineEngine {
       sourceName: `postgres:${tableName}`,
       sourceKind: 'postgres',
       sourceConfig: { sourceTable: tableName, rowLimit },
+      datasetName: args.datasetName,
+      headers,
+      rows,
+      visibilityMarkings: cleanMarkings,
+      token: args.token,
+    });
+  }
+
+  /**
+   * S3-compatible object storage connector (AWS S3 / GCS Interop / MinIO / R2) via pure SigV4.
+   * Supports `csv`, `json` (array of objects), and `ndjson`.
+   */
+  public async ingestS3Object(args: {
+    readonly datasetName: string;
+    readonly bucket: string;
+    readonly key: string;
+    readonly format: ObjectDataFormat;
+    readonly s3Config: S3ConnectorConfig;
+    readonly visibilityMarkings: JsonObject;
+    readonly token: DelegatedToken | undefined;
+    readonly maxBytes?: number;
+  }): Promise<Result<DatasetRecord>> {
+    if (!args.token) return err('UNAUTHORIZED', 'Missing principal token (fail-closed)');
+    let cleanMarkings: Readonly<Record<string, JsonValue>>;
+    try {
+      cleanMarkings = assertStorableJson(args.visibilityMarkings) as Readonly<Record<string, JsonValue>>;
+    } catch (e) {
+      return err('UNSERIALIZABLE_VALUE', e instanceof Error ? e.message : String(e));
+    }
+    if (!this.canSeeMarkings(args.token, cleanMarkings)) {
+      return err('FORBIDDEN', 'Caller lacks visibility permission for dataset markings');
+    }
+
+    const fetched = await fetchS3ObjectText({
+      config: args.s3Config,
+      bucket: args.bucket,
+      key: args.key,
+      ...(args.maxBytes !== undefined ? { maxBytes: args.maxBytes } : {}),
+    });
+    if (!fetched.ok) return fetched;
+
+    let headers: string[] = [];
+    let rows: (string | number | boolean | null)[][] = [];
+
+    if (args.format === 'csv') {
+      const parsed = parseCsvRecords(fetched.value);
+      if (!parsed.ok) return parsed;
+      headers = parsed.value.headers;
+      rows = parsed.value.rows;
+    } else if (args.format === 'ndjson') {
+      const parsed = parseNdjsonRecords(fetched.value);
+      if (!parsed.ok) return parsed;
+      const seen = new Set<string>();
+      for (const h of parsed.value.headers) {
+        const slug = sanitizeSlug(h);
+        if (!slug.ok) return slug;
+        if (seen.has(slug.value)) return err('INVALID_IDENTIFIER', `Duplicate column "${slug.value}"`);
+        seen.add(slug.value);
+        headers.push(slug.value);
+      }
+      rows = parsed.value.rows;
+    } else {
+      let body: unknown;
+      try {
+        body = JSON.parse(fetched.value);
+      } catch {
+        return err('INVALID_PARAMS', 'S3 JSON object is not valid JSON');
+      }
+      if (!Array.isArray(body) || body.length === 0) {
+        return err('INVALID_PARAMS', 'S3 JSON connector expects a non-empty array of objects');
+      }
+      const first = body[0];
+      if (!first || typeof first !== 'object' || Array.isArray(first)) {
+        return err('INVALID_PARAMS', 'S3 JSON items must be objects');
+      }
+      const rawKeys = Object.keys(first as Record<string, unknown>);
+      const seen = new Set<string>();
+      for (const k of rawKeys) {
+        const slug = sanitizeSlug(k);
+        if (!slug.ok) return slug;
+        if (seen.has(slug.value)) return err('INVALID_IDENTIFIER', `Duplicate column "${slug.value}"`);
+        seen.add(slug.value);
+        headers.push(slug.value);
+      }
+      rows = body.map((item) => {
+        const rec = item as Record<string, unknown>;
+        return rawKeys.map((k) => {
+          const v = rec[k];
+          if (v === null || v === undefined) return null;
+          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v;
+          return JSON.stringify(v);
+        });
+      });
+    }
+
+    return this.materializeRowsTx({
+      sourceId: `src_s3_${args.datasetName}`,
+      sourceName: `s3://${args.bucket}/${args.key}`,
+      sourceKind: 's3',
+      sourceConfig: { bucket: args.bucket, key: args.key, format: args.format, endpoint: args.s3Config.endpoint },
       datasetName: args.datasetName,
       headers,
       rows,

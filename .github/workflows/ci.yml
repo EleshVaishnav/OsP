@@ -136,3 +136,24 @@ jobs:
             --set serviceMonitor.enabled=true \
             --set bundleVolume.enabled=true \
           | kubeconform -strict -summary -ignore-missing-schemas
+
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive infra/terraform
+
+      - name: Validate AWS, GCP, and Azure Terraform modules (no backend)
+        run: |
+          for cloud in aws gcp azure; do
+            echo "=== Validating infra/terraform/$cloud ==="
+            (cd "infra/terraform/$cloud" && terraform init -backend=false -input=false && terraform validate)
+          done

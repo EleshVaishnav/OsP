@@ -24,6 +24,8 @@ import {
 } from './contract/index.js';
 import { evaluatePredicateOnRow, type DelegatedToken, type VisibilityPolicyRegistry } from './policy/index.js';
 import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from './policy/token.js';
+import { OidcJwtVerifier, resolveOidcConfigFromEnv } from './policy/oidc.js';
+import { resolveS3ConfigFromEnv, type S3ConnectorConfig } from './storage/s3.js';
 import { buildBoundedAggregateSql, buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
 import {
@@ -72,6 +74,8 @@ export interface VisraServerContext {
   readonly metricsToken?: string;
   readonly metricsCounter?: HttpMetricsCounter;
   readonly logger?: StructuredLogger;
+  readonly oidcVerifier?: OidcJwtVerifier;
+  readonly s3Config?: S3ConnectorConfig;
   readonly readReplicaCount?: number;
   readonly connectorAllowedOrigins?: readonly string[];
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
@@ -143,6 +147,17 @@ function extractBearer(req: http.IncomingMessage): string | undefined {
 /**
  * Reusable real HTTP handler (exported for live node:http integration tests).
  */
+async function verifyBearerToken(
+  rawToken: string | undefined,
+  ctx: VisraServerContext,
+  nowIso: string,
+) {
+  if (rawToken && !rawToken.startsWith('v1.') && ctx.oidcVerifier) {
+    return ctx.oidcVerifier.verifyJwt(rawToken, nowIso);
+  }
+  return verifySignedToken(rawToken, ctx.signingKey, nowIso);
+}
+
 export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestListener {
   const now = (): string => (ctx.nowIso ? ctx.nowIso() : new Date().toISOString());
   const counter = ctx.metricsCounter ?? createHttpMetricsCounter();
@@ -207,12 +222,12 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
 
       // Health & Kubernetes liveness/readiness probes (unauthenticated).
       if (method === 'GET' && url.pathname === '/healthz') {
-        sendJson(res, 200, { status: 'ok', service: 'visra', version: '0.8.0' });
+        sendJson(res, 200, { status: 'ok', service: 'visra', version: '1.0.0' });
         return;
       }
       if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/readyz')) {
         const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;
-        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '0.8.0' });
+        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '1.0.0' });
         return;
       }
 
@@ -221,7 +236,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         const rawMetricsBearer = extractBearer(req);
         let authorized = safeTokenMatch(rawMetricsBearer, ctx.metricsToken);
         if (!authorized && rawMetricsBearer) {
-          const v = verifySignedToken(rawMetricsBearer, ctx.signingKey, now());
+          const v = await verifyBearerToken(rawMetricsBearer, ctx, now());
           if (
             v.ok &&
             !(await ctx.revocation.isRevoked(v.value.tokenId)) &&
@@ -255,9 +270,9 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
-      // Every other endpoint requires a cryptographically verified, non-expired, non-revoked token.
+      // Every other endpoint requires a cryptographically verified, non-expired, non-revoked token (HMAC or OIDC RS256).
       const rawToken = extractBearer(req);
-      const verified = verifySignedToken(rawToken, ctx.signingKey, now());
+      const verified = await verifyBearerToken(rawToken, ctx, now());
       if (!verified.ok) {
         sendJson(res, statusForRefusal(verified.error.code), verified);
         return;
@@ -302,7 +317,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '0.8.0',
+            version: '1.0.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -320,6 +335,8 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
               approvals: Boolean(ctx.approvals),
               aip: Boolean(ctx.aip),
               cluster: Boolean(ctx.cluster && ctx.jobQueue),
+              s3: Boolean(ctx.s3Config),
+              oidc: Boolean(ctx.oidcVerifier),
             },
           },
         });
@@ -835,6 +852,39 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // Layer 3 (v1.0.0): POST /api/v1/connectors/s3 (SigV4 object storage connector)
+      if (method === 'POST' && url.pathname === '/api/v1/connectors/s3' && ctx.pipelines) {
+        if (!ctx.s3Config) {
+          sendJson(
+            res,
+            503,
+            err('MISSING_POLICY', 'S3 connector is not configured. Set VISRA_S3_ENDPOINT, VISRA_S3_ACCESS_KEY_ID, VISRA_S3_SECRET_ACCESS_KEY, and VISRA_S3_ALLOWED_ORIGINS.'),
+          );
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const fmt = body['format'];
+        if (fmt !== 'csv' && fmt !== 'json' && fmt !== 'ndjson') {
+          sendJson(res, 400, err('INVALID_PARAMS', 'format must be csv | json | ndjson'));
+          return;
+        }
+        const ingested = await ctx.pipelines.ingestS3Object({
+          datasetName: typeof body['datasetName'] === 'string' ? body['datasetName'] : '',
+          bucket: typeof body['bucket'] === 'string' ? body['bucket'] : '',
+          key: typeof body['key'] === 'string' ? body['key'] : '',
+          format: fmt,
+          s3Config: ctx.s3Config,
+          visibilityMarkings: (body['visibilityMarkings'] as JsonObject) ?? {},
+          token,
+        });
+        sendJson(res, ingested.ok ? 201 : statusForRefusal(ingested.error.code), ingested);
+        return;
+      }
+
       // v0.6.0: POST /api/v1/connectors/postgres (read-only visra_ro table snapshot; blocks visra_*)
       if (method === 'POST' && url.pathname === '/api/v1/connectors/postgres' && ctx.pipelines) {
         const body = await readJsonBody(req);
@@ -1273,6 +1323,18 @@ async function createRuntimeFromEnv(): Promise<{
     console.error(`Startup aborted (fail-closed): ${aipCfgRes.error.code}: ${aipCfgRes.error.message}`);
     process.exit(1);
   }
+  const s3CfgRes = resolveS3ConfigFromEnv(process.env);
+  if (!s3CfgRes.ok) {
+    console.error(`Startup aborted (fail-closed): ${s3CfgRes.error.code}: ${s3CfgRes.error.message}`);
+    process.exit(1);
+  }
+  const oidcCfgRes = resolveOidcConfigFromEnv(process.env);
+  if (!oidcCfgRes.ok) {
+    console.error(`Startup aborted (fail-closed): ${oidcCfgRes.error.code}: ${oidcCfgRes.error.message}`);
+    process.exit(1);
+  }
+  const oidcVerifier = oidcCfgRes.value ? new OidcJwtVerifier(oidcCfgRes.value) : undefined;
+  const s3Config = s3CfgRes.value;
   const aip = aipCfgRes.value
     ? new VisraAipEngine({
         providerClient: createHttpAipClient(aipCfgRes.value),
@@ -1309,6 +1371,8 @@ async function createRuntimeFromEnv(): Promise<{
     metricsCounter: createHttpMetricsCounter(),
     logger,
     ...(metricsToken ? { metricsToken } : {}),
+    ...(oidcVerifier ? { oidcVerifier } : {}),
+    ...(s3Config ? { s3Config } : {}),
     ...(aip ? { aip } : {}),
     connectorAllowedOrigins,
     objectTypes: bundle.objectTypes,
@@ -1354,7 +1418,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.8.0' },
+            serverInfo: { name: 'visra', version: '1.0.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',
@@ -1693,7 +1757,7 @@ if (isDirectExecution()) {
           `${role}-${os.hostname()}-${randomUUID().slice(0, 8)}`;
         const sendHeartbeat = () => {
           ctx.cluster
-            ?.heartbeat({ nodeId, role, version: '0.8.0' })
+            ?.heartbeat({ nodeId, role, version: '1.0.0' })
             .catch((e) => console.error('heartbeat error:', e));
         };
         sendHeartbeat();

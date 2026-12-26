@@ -15,7 +15,8 @@ services:
       - ../../migrations/004_visra_aip_sessions.sql:/docker-entrypoint-initdb.d/004_visra_aip_sessions.sql:ro
       - ../../migrations/005_visra_saved_views.sql:/docker-entrypoint-initdb.d/005_visra_saved_views.sql:ro
       - ../../migrations/006_visra_cluster.sql:/docker-entrypoint-initdb.d/006_visra_cluster.sql:ro
-      - ./init-ro-role.sh:/docker-entrypoint-initdb.d/007_init_ro_role.sh:ro
+      - ../../migrations/007_visra_s3_sources.sql:/docker-entrypoint-initdb.d/007_visra_s3_sources.sql:ro
+      - ./init-ro-role.sh:/docker-entrypoint-initdb.d/008_init_ro_role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U visra -d visra"]
       interval: 5s

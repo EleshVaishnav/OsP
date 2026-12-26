@@ -12,7 +12,7 @@ Connect real data, model typed ontology objects and links, run read-only SQL pip
 
 Most open-source “Foundry clones” and AI-agent frameworks build the flashy UI first and skip the hard correctness problems that make operational systems safe in production. Visra flips that order:
 
-| Problem | Typical OSS Clone / Agent Stack | Visra (`v0.6.0`) |
+| Problem | Typical OSS Clone / Agent Stack | Visra (`v1.0.0`) |
 |---|---|---|
 | Flaky external API write times out | Retries blindly → duplicate side effect | **Journal-first ledger** + canonical `FOR UPDATE` **write fence** (`UNKNOWN_OUTCOME` freezes entity until resolved with evidence) |
 | AI reads prompt-injection text inside a DB column | Executes tool call directly | **Field-level taint gate** — LLM can only queue `PENDING` approvals bound to an exact canonical **`planHash`** |
@@ -69,7 +69,7 @@ Every tab runs under strict CSP (`default-src 'self'; script-src 'self'; style-s
 
 ---
 
-## What's Inside (`v0.6.0`)
+## What's Inside (`v1.0.0`)
 
 - **Core Action & Guardrail Engine (`v0.1.1`):** Journal-first atomic Postgres ledger, `FOR UPDATE` write fences, separate `visra`/`visra_ro` roles, HMAC-SHA256 auth & revocation, taint gate, four-eyes approvals, Zone 1 → Zone 2 staging/promotion, SSRF-guarded HTTP adapter, bounded MCP stdio.
 - **Data, Ontology & SQL Pipelines (`v0.2.0`):** Persistent link graph (`create`, real `delete`, forward/reverse, visibility-scoped multi-hop BFS), RFC-4180 CSV & SSRF-guarded REST JSON connectors, safe read-only `SELECT`/`WITH` SQL pipeline engine (zero `exec()`/`eval()`), lineage DAG, and live 12-way Postgres write-fence race test.
@@ -79,6 +79,7 @@ Every tab runs under strict CSP (`default-src 'self'; script-src 'self'; style-s
 - **Onboarding & Foundry Polish (`v0.6.0`):** `visra --role=cli init <dir>` scaffolder, read-only **`postgres` source connector** (blocks internal `visra_*` tables), persistent **Saved Views** (`explorer` & `analytics`), **clickable BFS graph nodes** to pivot across linked objects, CI **`docker build` + `docker compose config`** verification, and ready-to-post launch kit.
 - **Cluster Layer 1 — Horizontal Scale Core (`v0.7.0`):** Multi-node runtime on PostgreSQL 17 ([`CLOUD_ROADMAP.md`](CLOUD_ROADMAP.md)): monotonic fencing-token leader election (`visra_leader_leases`), node heartbeat registry (`visra_cluster_nodes`), `FOR UPDATE SKIP LOCKED` job queue with retries/backoff/DLQ (`visra_job_queue`), optional read-replica round-robin routing (`DATABASE_READ_REPLICA_URLS`), `--role=worker` mode, Kubernetes `/healthz` + `/readyz` probes, and auth-gated Prometheus `/metrics`.
 - **Cluster Layer 2 — Kubernetes & Observability (`v0.8.0`):** Hardened Helm chart (`infra/helm/visra/`) separating `api`, `worker`, and leader-elected `reconciler` Deployments (non-root `runAsUser: 1000`, `readOnlyRootFilesystem: true`, `drop: ["ALL"]`, HPA, PDB, split egress/API-ingress `NetworkPolicy`, optional `ServiceMonitor`), zero-dep W3C `traceparent` propagation + secret-redacting structured JSON logs (`src/observability/index.ts`), and CI `helm lint --strict` + `kubeconform` validation.
+- **Cluster Layers 3 & 4 — S3 SigV4, OIDC/JWKS & Multi-Cloud Terraform (`v1.0.0`):** Zero-dep S3-compatible object storage connector (`src/storage/s3.ts`: AWS S3 / GCS Interop / MinIO / R2, CSV/JSON/NDJSON, `POST /api/v1/connectors/s3`), zero-dep RS256 OIDC/JWKS verifier (`src/policy/oidc.ts`), and AWS/GCP/Azure Terraform modules (`infra/terraform/`) validated in CI via `terraform fmt -check` + `terraform validate`. All 4 cluster layers shipped with **`1` runtime dependency (`pg`)**.
 
 ---
 
@@ -90,7 +91,7 @@ Every tab runs under strict CSP (`default-src 'self'; script-src 'self'; style-s
 | Actions & Governance | `POST /api/v1/actions/:name/execute`, `GET/POST /api/v1/approvals`, `POST /api/v1/approvals/:id/decide`, `GET /api/v1/reconcile-queue`, `POST /api/v1/reconcile-queue/:id/resolve`, `GET /api/v1/audit`, `POST /api/v1/tokens/revoke` |
 | Staging (Zone 1 → 2) | `GET/POST /api/v1/staging`, `PATCH /api/v1/staging/:id/retype`, `POST /api/v1/staging/:id/promote` |
 | Ontology Graph | `POST/DELETE /api/v1/ontology/links`, `GET /api/v1/ontology/objects/:type/:pk/links/:linkName`, `POST /api/v1/ontology/traverse` |
-| Connectors, Pipelines & Lineage | `POST /api/v1/connectors/csv`, `POST /api/v1/connectors/rest`, `POST /api/v1/connectors/postgres`, `GET /api/v1/datasets`, `GET /api/v1/datasets/:name/rows`, `POST /api/v1/datasets/:name/aggregate`, `GET/POST /api/v1/pipelines`, `POST /api/v1/pipelines/:id/run`, `GET /api/v1/pipeline-runs`, `GET /api/v1/lineage` |
+| Connectors, Pipelines & Lineage | `POST /api/v1/connectors/csv`, `POST /api/v1/connectors/rest`, `POST /api/v1/connectors/postgres`, `POST /api/v1/connectors/s3`, `GET /api/v1/datasets`, `GET /api/v1/datasets/:name/rows`, `POST /api/v1/datasets/:name/aggregate`, `GET/POST /api/v1/pipelines`, `POST /api/v1/pipelines/:id/run`, `GET /api/v1/pipeline-runs`, `GET /api/v1/lineage` |
 | Saved Views | `GET/POST /api/v1/views`, `DELETE /api/v1/views/:viewId` |
 | AIP Agent | `POST /api/v1/aip/ask`, `GET /api/v1/aip/runs` |
 | Cluster & Jobs (`v0.7.0`) | `GET /healthz`, `GET /readyz`, `GET /metrics` (token-gated), `GET /api/v1/cluster/status`, `GET/POST /api/v1/jobs`, `POST /api/v1/pipelines/:id/enqueue` |
@@ -130,7 +131,7 @@ npm test                                      # Boundary checks + strict tsc + f
 |---|---|
 | [`docs/quickstart.md`](docs/quickstart.md) | PostgreSQL 17 setup, `VISRA_CONTRACT_MODULE` guide, `docker compose`, and AIP env vars |
 | [`docs/launch-kit.md`](docs/launch-kit.md) | Ready-to-post Show HN, Reddit, and X drafts |
-| [`ROADMAP.md`](ROADMAP.md) | Release history (`v0.1.0` → `v0.8.0`) |
+| [`ROADMAP.md`](ROADMAP.md) | Release history (`v0.1.0` → `v1.0.0`) |
 | [`CLOUD_ROADMAP.md`](CLOUD_ROADMAP.md) | Distributed cluster & multi-cloud stack roadmap (Layers 1–4) |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 6-layer architecture, ledger state machine, invariants `I1`–`I8`, and non-goals |
 | [`SECURITY.md`](SECURITY.md) | Threat model, fail-closed guarantees, taint-gate boundary, and security non-goals |

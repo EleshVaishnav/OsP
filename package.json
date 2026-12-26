@@ -1,6 +1,6 @@
 {
   "name": "visra",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": "Open-source Palantir Foundry + AIP platform on PostgreSQL 17 with horizontal cluster primitives.",
   "license": "Apache-2.0",
   "type": "module",
