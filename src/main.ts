@@ -1,14 +1,15 @@
 /**
  * Visra production entrypoint (ADR-0004):
- *   node dist/src/main.js --role=server | mcp | reconciler | cli
+ *   node dist/src/main.js --role=server | worker | mcp | reconciler | cli
  *
  * Fail-closed startup (zero default secrets/passwords), separate write & read-only Postgres pools,
- * real HMAC-SHA256 token verification, pre-pagination SQL visibility pushdown, and bounded MCP stdio.
+ * optional read-replica routing, leader-elected reconciler, SKIP LOCKED worker, probes & /metrics.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import pg from 'pg';
@@ -25,6 +26,14 @@ import { evaluatePredicateOnRow, type DelegatedToken, type VisibilityPolicyRegis
 import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from './policy/token.js';
 import { buildBoundedAggregateSql, buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
+import {
+  createHttpMetricsCounter,
+  formatPrometheusMetrics,
+  PgClusterCoordinator,
+  PgJobQueue,
+  ReadReplicaRouter,
+  type HttpMetricsCounter,
+} from './cluster/index.js';
 import { PgApprovalStore } from './ledger/approvals.js';
 import { PgOntologyGraph } from './ontology/graph.js';
 import { PgPipelineEngine } from './pipelines/index.js';
@@ -38,9 +47,10 @@ import type { ExecutionEnvelope, HumanApprovalGrant } from './taint/index.js';
 
 const { Pool } = pg;
 
-type VisraRole = 'server' | 'mcp' | 'reconciler' | 'cli';
+type VisraRole = 'server' | 'worker' | 'mcp' | 'reconciler' | 'cli';
 
 const MAX_BODY_BYTES = 256 * 1024;
+const PROCESS_STARTED_AT_MS = Date.now();
 
 export interface VisraServerContext {
   readonly ledger: PgLedgerStore;
@@ -50,6 +60,11 @@ export interface VisraServerContext {
   readonly pipelines?: PgPipelineEngine;
   readonly views?: PgSavedViewsStore;
   readonly aip?: VisraAipEngine;
+  readonly cluster?: PgClusterCoordinator;
+  readonly jobQueue?: PgJobQueue;
+  readonly metricsToken?: string;
+  readonly metricsCounter?: HttpMetricsCounter;
+  readonly readReplicaCount?: number;
   readonly connectorAllowedOrigins?: readonly string[];
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
   readonly actionTypes: ReadonlyMap<string, ActionTypeDef>;
@@ -58,6 +73,13 @@ export interface VisraServerContext {
   readonly revocation: PgRevocationLookup;
   readonly pingHealth?: () => Promise<boolean>;
   readonly nowIso?: () => string;
+}
+
+function safeTokenMatch(provided: string | undefined, expected: string | undefined): boolean {
+  if (!provided || !expected) return false;
+  const h1 = createHash('sha256').update(provided).digest();
+  const h2 = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(h1, h2);
 }
 
 function statusForRefusal(code: RefusalCode): number {
@@ -115,11 +137,13 @@ function extractBearer(req: http.IncomingMessage): string | undefined {
  */
 export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestListener {
   const now = (): string => (ctx.nowIso ? ctx.nowIso() : new Date().toISOString());
+  const counter = ctx.metricsCounter ?? createHttpMetricsCounter();
 
   return async (req, res) => {
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', 'http://localhost');
     const segments = url.pathname.split('/').filter(Boolean);
+    res.once('finish', () => counter.record(res.statusCode));
 
     try {
       // Static Operator Console UI (strict CSP, zero inline scripts/styles).
@@ -159,10 +183,53 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
-      // Health check (only unauthenticated endpoint).
-      if (method === 'GET' && url.pathname === '/health') {
+      // Health & Kubernetes liveness/readiness probes (unauthenticated).
+      if (method === 'GET' && url.pathname === '/healthz') {
+        sendJson(res, 200, { status: 'ok', service: 'visra', version: '0.7.0' });
+        return;
+      }
+      if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/readyz')) {
         const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;
-        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra' });
+        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '0.7.0' });
+        return;
+      }
+
+      // Prometheus /metrics (fail-closed: requires VISRA_METRICS_TOKEN or admin/visra_operator Bearer token).
+      if (method === 'GET' && url.pathname === '/metrics') {
+        const rawMetricsBearer = extractBearer(req);
+        let authorized = safeTokenMatch(rawMetricsBearer, ctx.metricsToken);
+        if (!authorized && rawMetricsBearer) {
+          const v = verifySignedToken(rawMetricsBearer, ctx.signingKey, now());
+          if (
+            v.ok &&
+            !(await ctx.revocation.isRevoked(v.value.tokenId)) &&
+            (v.value.roles.includes('admin') || v.value.roles.includes('visra_operator'))
+          ) {
+            authorized = true;
+          }
+        }
+        if (!authorized) {
+          sendJson(res, 401, err('UNAUTHORIZED', 'Valid metrics token or admin/visra_operator Bearer token required'));
+          return;
+        }
+        const snapshot = ctx.cluster
+          ? await ctx.cluster.getStatusSnapshot()
+          : {
+              activeNodes: 1,
+              staleNodes: 0,
+              nodes: [],
+              leases: [],
+              jobCounts: { QUEUED: 0, LEASED: 0, SUCCEEDED: 0, FAILED: 0, DEAD_LETTER: 0 },
+              fencedEntities: 0,
+            };
+        const text = formatPrometheusMetrics({
+          uptimeSeconds: (Date.now() - PROCESS_STARTED_AT_MS) / 1000,
+          httpCounts: counter.getCounts(),
+          snapshot,
+          replicaCount: ctx.readReplicaCount ?? 0,
+        });
+        res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
+        res.end(text);
         return;
       }
 
@@ -213,7 +280,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '0.6.0',
+            version: '0.7.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -230,6 +297,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
               views: Boolean(ctx.views),
               approvals: Boolean(ctx.approvals),
               aip: Boolean(ctx.aip),
+              cluster: Boolean(ctx.cluster && ctx.jobQueue),
             },
           },
         });
@@ -918,6 +986,86 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // Layer 1 (v0.7.0): POST /api/v1/pipelines/:id/enqueue
+      if (
+        method === 'POST' &&
+        segments.length === 5 &&
+        segments[0] === 'api' &&
+        segments[1] === 'v1' &&
+        segments[2] === 'pipelines' &&
+        segments[4] === 'enqueue' &&
+        ctx.pipelines &&
+        ctx.jobQueue
+      ) {
+        const pipelineId = decodeURIComponent(segments[3] ?? '');
+        const visiblePip = (await ctx.pipelines.listPipelines(token)).find((p) => p.pipelineId === pipelineId);
+        if (!visiblePip) {
+          sendJson(res, 404, err('TARGET_NOT_FOUND', `Pipeline "${pipelineId}" not found`));
+          return;
+        }
+        const enqueued = await ctx.jobQueue.enqueue({
+          kind: 'pipeline_run',
+          payload: { pipelineId },
+          visibilityMarkings: visiblePip.visibilityMarkings as JsonObject,
+          token,
+        });
+        sendJson(res, enqueued.ok ? 202 : statusForRefusal(enqueued.error.code), enqueued);
+        return;
+      }
+
+      // Layer 1 (v0.7.0): GET /api/v1/cluster/status (admin / visra_operator only)
+      if (method === 'GET' && url.pathname === '/api/v1/cluster/status' && ctx.cluster) {
+        if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
+          sendJson(res, 403, err('FORBIDDEN', 'admin or visra_operator role required'));
+          return;
+        }
+        const snapshot = await ctx.cluster.getStatusSnapshot();
+        sendJson(res, 200, { ok: true, value: { ...snapshot, readReplicaCount: ctx.readReplicaCount ?? 0 } });
+        return;
+      }
+
+      // Layer 1 (v0.7.0): GET /api/v1/jobs
+      if (method === 'GET' && url.pathname === '/api/v1/jobs' && ctx.jobQueue) {
+        const limitRaw = url.searchParams.get('limit');
+        const items = await ctx.jobQueue.listVisibleJobs(token, limitRaw !== null ? Number(limitRaw) : 50);
+        sendJson(res, 200, { ok: true, value: items });
+        return;
+      }
+
+      // Layer 1 (v0.7.0): POST /api/v1/jobs
+      if (method === 'POST' && url.pathname === '/api/v1/jobs' && ctx.jobQueue) {
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const kind = body['kind'];
+        if (kind !== 'pipeline_run' && kind !== 'reconcile_batch') {
+          sendJson(res, 400, err('INVALID_PARAMS', 'kind must be pipeline_run | reconcile_batch'));
+          return;
+        }
+        const payload = (body['payload'] as JsonObject) ?? {};
+        let markings = (body['visibilityMarkings'] as JsonObject) ?? {};
+        if (kind === 'pipeline_run' && ctx.pipelines) {
+          const pipelineId = typeof payload['pipelineId'] === 'string' ? payload['pipelineId'] : '';
+          const visiblePip = (await ctx.pipelines.listPipelines(token)).find((p) => p.pipelineId === pipelineId);
+          if (!visiblePip) {
+            sendJson(res, 404, err('TARGET_NOT_FOUND', `Pipeline "${pipelineId}" not found`));
+            return;
+          }
+          markings = visiblePip.visibilityMarkings as JsonObject;
+        }
+        const enqueued = await ctx.jobQueue.enqueue({
+          kind,
+          payload,
+          visibilityMarkings: markings,
+          ...(typeof body['maxAttempts'] === 'number' ? { maxAttempts: body['maxAttempts'] } : {}),
+          token,
+        });
+        sendJson(res, enqueued.ok ? 202 : statusForRefusal(enqueued.error.code), enqueued);
+        return;
+      }
+
       // Stage 2: GET /api/v1/lineage
       if (method === 'GET' && url.pathname === '/api/v1/lineage' && ctx.pipelines) {
         const lineage = await ctx.pipelines.getLineageGraph(token);
@@ -991,10 +1139,10 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
 function parseRole(argv: readonly string[]): VisraRole {
   const flag = argv.find((a) => a.startsWith('--role='));
   const value = flag ? flag.slice('--role='.length) : 'server';
-  if (value === 'server' || value === 'mcp' || value === 'reconciler' || value === 'cli') {
+  if (value === 'server' || value === 'worker' || value === 'mcp' || value === 'reconciler' || value === 'cli') {
     return value;
   }
-  console.error(`Invalid --role="${value}". Expected: server | mcp | reconciler | cli`);
+  console.error(`Invalid --role="${value}". Expected: server | worker | mcp | reconciler | cli`);
   process.exit(2);
 }
 
@@ -1048,7 +1196,13 @@ async function createRuntimeFromEnv(): Promise<{
   }
   const bundle = loaded.value;
   const writePool = new Pool({ connectionString: env.databaseUrl });
-  const readOnlyPool = new Pool({ connectionString: env.readOnlyUrl });
+  const primaryRoPool = new Pool({ connectionString: env.readOnlyUrl });
+  const replicaUrls = (process.env['DATABASE_READ_REPLICA_URLS'] ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const replicaPools = replicaUrls.map((connectionString) => new Pool({ connectionString }));
+  const readOnlyPool = new ReadReplicaRouter(primaryRoPool, replicaPools);
   const txWritePool = asTxPool(writePool);
   const ledger = new PgLedgerStore({
     writePool: txWritePool,
@@ -1084,6 +1238,14 @@ async function createRuntimeFromEnv(): Promise<{
     readOnlyPool,
     policies: bundle.policies,
   });
+  const cluster = new PgClusterCoordinator({
+    writePool: txWritePool,
+    readOnlyPool: primaryRoPool,
+  });
+  const jobQueue = new PgJobQueue({
+    writePool: txWritePool,
+    readOnlyPool: primaryRoPool,
+  });
   const aipCfgRes = resolveAipConfigFromEnv(process.env);
   if (!aipCfgRes.ok) {
     console.error(`Startup aborted (fail-closed): ${aipCfgRes.error.code}: ${aipCfgRes.error.message}`);
@@ -1107,6 +1269,7 @@ async function createRuntimeFromEnv(): Promise<{
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const metricsToken = (process.env['VISRA_METRICS_TOKEN'] ?? '').trim() || undefined;
   const ctx: VisraServerContext = {
     ledger,
     staging,
@@ -1114,6 +1277,11 @@ async function createRuntimeFromEnv(): Promise<{
     graph,
     pipelines,
     views,
+    cluster,
+    jobQueue,
+    readReplicaCount: replicaPools.length,
+    metricsCounter: createHttpMetricsCounter(),
+    ...(metricsToken ? { metricsToken } : {}),
     ...(aip ? { aip } : {}),
     connectorAllowedOrigins,
     objectTypes: bundle.objectTypes,
@@ -1123,14 +1291,14 @@ async function createRuntimeFromEnv(): Promise<{
     revocation: ledger.getRevocationStore(),
     pingHealth: async () => {
       try {
-        await readOnlyPool.query('SELECT 1');
+        await primaryRoPool.query('SELECT 1');
         return true;
       } catch {
         return false;
       }
     },
   };
-  return { ctx, bundle, writePool, readOnlyPool };
+  return { ctx, bundle, writePool, readOnlyPool: primaryRoPool };
 }
 
 function startMcpStdio(ctx: VisraServerContext): void {
@@ -1159,7 +1327,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.6.0' },
+            serverInfo: { name: 'visra', version: '0.7.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',
@@ -1493,21 +1661,104 @@ if (isDirectExecution()) {
   } else {
     createRuntimeFromEnv()
       .then(({ ctx, bundle }) => {
+        const nodeId =
+          (process.env['VISRA_NODE_ID'] ?? '').trim() ||
+          `${role}-${os.hostname()}-${randomUUID().slice(0, 8)}`;
+        const sendHeartbeat = () => {
+          ctx.cluster
+            ?.heartbeat({ nodeId, role, version: '0.7.0' })
+            .catch((e) => console.error('heartbeat error:', e));
+        };
+        sendHeartbeat();
+        setInterval(sendHeartbeat, 10_000).unref();
+
         if (role === 'server') {
           const port = Number(process.env['VISRA_PORT'] ?? '8080');
           const server = http.createServer(createVisraHttpHandler(ctx));
           server.listen(port, () => {
             console.log(
-              `Visra server listening on :${port} (bundle="${bundle.name}", types=${bundle.objectTypes.size}, actions=${bundle.actionTypes.size})`,
+              `Visra server listening on :${port} (nodeId="${nodeId}", bundle="${bundle.name}", replicas=${ctx.readReplicaCount ?? 0})`,
             );
           });
         } else if (role === 'mcp') {
           startMcpStdio(ctx);
+        } else if (role === 'worker') {
+          const pollMs = Math.max(200, Number(process.env['VISRA_WORKER_POLL_MS'] ?? '1000'));
+          const leaseSeconds = Math.max(5, Number(process.env['VISRA_WORKER_LEASE_SECONDS'] ?? '60'));
+          console.log(`Visra worker running (nodeId="${nodeId}", poll=${pollMs}ms, lease=${leaseSeconds}s)`);
+          let busy = false;
+          setInterval(async () => {
+            if (busy || !ctx.jobQueue) return;
+            busy = true;
+            try {
+              await ctx.jobQueue.reclaimExpiredLeases();
+              const job = await ctx.jobQueue.claimNext({ workerId: nodeId, leaseSeconds });
+              if (!job) return;
+              if (job.kind === 'reconcile_batch') {
+                const count = await ctx.ledger.reconcilePendingBatch(50);
+                await ctx.jobQueue.complete({
+                  jobId: job.jobId,
+                  workerId: nodeId,
+                  leaseToken: job.leaseToken,
+                  result: { reconciled: count },
+                });
+              } else if (job.kind === 'pipeline_run' && ctx.pipelines) {
+                const pipelineId = typeof job.payload['pipelineId'] === 'string' ? job.payload['pipelineId'] : '';
+                const attrs: Record<string, string> = {};
+                for (const [k, v] of Object.entries(job.visibilityMarkings)) {
+                  if (typeof v === 'string') attrs[k] = v;
+                }
+                const workerToken: DelegatedToken = {
+                  tokenId: `tok_worker_${job.jobId}`,
+                  actorId: job.createdBy,
+                  callerChain: [job.createdBy, `worker:${nodeId}`],
+                  roles: ['visra_operator'],
+                  attributes: attrs,
+                  expiresAtIso: new Date(Date.now() + leaseSeconds * 1000).toISOString(),
+                };
+                const runRes = await ctx.pipelines.runPipeline({ pipelineId, token: workerToken });
+                if (runRes.ok) {
+                  await ctx.jobQueue.complete({
+                    jobId: job.jobId,
+                    workerId: nodeId,
+                    leaseToken: job.leaseToken,
+                    result: { runId: runRes.value.runId, rowsWritten: runRes.value.rowsWritten },
+                  });
+                } else {
+                  await ctx.jobQueue.fail({
+                    jobId: job.jobId,
+                    workerId: nodeId,
+                    leaseToken: job.leaseToken,
+                    errorMessage: `${runRes.error.code}: ${runRes.error.message}`,
+                  });
+                }
+              }
+            } catch (e) {
+              console.error('worker tick error:', e);
+            } finally {
+              busy = false;
+            }
+          }, pollMs);
         } else {
           const intervalMs = Number(process.env['VISRA_RECONCILER_INTERVAL_MS'] ?? '5000');
-          console.log(`Visra read-only reconciler running (bundle="${bundle.name}", interval ${intervalMs}ms)`);
-          setInterval(() => {
-            ctx.ledger.reconcilePendingBatch(25).catch((e) => console.error('reconcile error:', e));
+          const leaseSeconds = Math.max(10, Number(process.env['VISRA_LEADER_LEASE_SECONDS'] ?? '30'));
+          console.log(
+            `Visra leader-elected reconciler running (nodeId="${nodeId}", interval=${intervalMs}ms, lease=${leaseSeconds}s)`,
+          );
+          setInterval(async () => {
+            try {
+              if (ctx.cluster) {
+                const lease = await ctx.cluster.tryAcquireOrRenewLeader({
+                  leaseName: 'reconciler',
+                  holderId: nodeId,
+                  leaseSeconds,
+                });
+                if (!lease) return;
+              }
+              await ctx.ledger.reconcilePendingBatch(25);
+            } catch (e) {
+              console.error('reconcile error:', e);
+            }
           }, intervalMs);
         }
       })

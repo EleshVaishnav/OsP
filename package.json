@@ -1,7 +1,7 @@
 {
   "name": "visra",
-  "version": "0.6.0",
-  "description": "Postgres-backed action-ledger and write-fence sidecar for single-effect external mutations.",
+  "version": "0.7.0",
+  "description": "Open-source Palantir Foundry + AIP platform on PostgreSQL 17 with horizontal cluster primitives.",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
@@ -16,6 +16,7 @@
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "test": "npm run check:boundaries && npm run build && node --test --test-concurrency=1 dist/tests/*.test.js",
     "start": "node dist/src/main.js --role=server",
+    "start:worker": "node dist/src/main.js --role=worker",
     "start:mcp": "node dist/src/main.js --role=mcp",
     "start:reconciler": "node dist/src/main.js --role=reconciler",
     "cli": "node dist/src/main.js --role=cli"

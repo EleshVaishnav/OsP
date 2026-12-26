@@ -177,7 +177,7 @@ test(
       const schemaJson = (await (await fetch(`${base}/api/v1/schema`, { headers: euHdr })).json()) as {
         value: { version: string; features: { views: boolean } };
       };
-      assert.equal(schemaJson.value.version, '0.6.0');
+      assert.equal(schemaJson.value.version, '0.7.0');
       assert.equal(schemaJson.value.features.views, true);
 
       // 2. Postgres source connector blocks internal visra_* tables!

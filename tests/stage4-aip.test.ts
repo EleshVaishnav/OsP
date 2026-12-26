@@ -339,7 +339,7 @@ test(
       const schemaBody = (await (await fetch(`${base}/api/v1/schema`, { headers: euHdr })).json()) as {
         value: { version: string; features: { aip: boolean }; aip: { provider: string; model: string } };
       };
-      assert.equal(schemaBody.value.version, '0.6.0');
+      assert.equal(schemaBody.value.version, '0.7.0');
       assert.equal(schemaBody.value.features.aip, true);
       assert.equal(schemaBody.value.aip.provider, 'gemini');
 
