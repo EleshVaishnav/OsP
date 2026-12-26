@@ -1,0 +1,17 @@
+{
+  "name": "create-visra",
+  "version": "1.1.0",
+  "description": "Zero-dependency scaffolder for a standalone Visra domain workspace (Postgres 17 + optional DuckDB/Parquet lakehouse).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "create-visra": "./bin/create-visra.mjs"
+  },
+  "files": [
+    "bin",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

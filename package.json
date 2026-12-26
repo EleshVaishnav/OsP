@@ -1,7 +1,7 @@
 {
   "name": "visra",
-  "version": "1.0.0",
-  "description": "Open-source Palantir Foundry + AIP platform on PostgreSQL 17 with horizontal cluster primitives.",
+  "version": "1.1.0",
+  "description": "Open-source Foundry Ontology & Action Firewall for AI Agents on PostgreSQL 17 with optional DuckDB/Parquet lakehouse.",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
@@ -28,5 +28,8 @@
     "@types/node": "^24.0.0",
     "@types/pg": "^8.15.0",
     "typescript": "^5.9.0"
+  },
+  "optionalDependencies": {
+    "@duckdb/node-api": "^2.0.1-r.2"
   }
 }

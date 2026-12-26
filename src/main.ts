@@ -46,6 +46,7 @@ import {
 import { PgApprovalStore } from './ledger/approvals.js';
 import { PgOntologyGraph } from './ontology/graph.js';
 import { PgPipelineEngine } from './pipelines/index.js';
+import { DuckDbLakehouse, resolveLakehouseDirFromEnv } from './lakehouse/index.js';
 import { PgSavedViewsStore } from './views/index.js';
 import { scaffoldStarterBundle } from './scaffold/index.js';
 import { createHttpAipClient, resolveAipConfigFromEnv, VisraAipEngine } from './aip/index.js';
@@ -67,6 +68,7 @@ export interface VisraServerContext {
   readonly approvals?: PgApprovalStore;
   readonly graph?: PgOntologyGraph;
   readonly pipelines?: PgPipelineEngine;
+  readonly lakehouse?: DuckDbLakehouse;
   readonly views?: PgSavedViewsStore;
   readonly aip?: VisraAipEngine;
   readonly cluster?: PgClusterCoordinator;
@@ -222,12 +224,12 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
 
       // Health & Kubernetes liveness/readiness probes (unauthenticated).
       if (method === 'GET' && url.pathname === '/healthz') {
-        sendJson(res, 200, { status: 'ok', service: 'visra', version: '1.0.0' });
+        sendJson(res, 200, { status: 'ok', service: 'visra', version: '1.1.0' });
         return;
       }
       if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/readyz')) {
         const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;
-        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '1.0.0' });
+        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '1.1.0' });
         return;
       }
 
@@ -317,7 +319,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '1.0.0',
+            version: '1.1.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -331,6 +333,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
             features: {
               graph: Boolean(ctx.graph),
               pipelines: Boolean(ctx.pipelines),
+              lakehouse: Boolean(ctx.lakehouse),
               views: Boolean(ctx.views),
               approvals: Boolean(ctx.approvals),
               aip: Boolean(ctx.aip),
@@ -1145,6 +1148,105 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         return;
       }
 
+      // v1.1.0: DuckDB + Parquet Lakehouse (operator-only; Parquet files carry no per-row Postgres markings)
+      if (method === 'GET' && url.pathname === '/api/v1/lakehouse/files') {
+        if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
+          sendJson(res, 403, err('FORBIDDEN', 'admin or visra_operator role required for lakehouse access'));
+          return;
+        }
+        if (!ctx.lakehouse || !(await ctx.lakehouse.isAvailable())) {
+          sendJson(
+            res,
+            503,
+            err('MISSING_POLICY', 'Lakehouse is not configured or @duckdb/node-api is unavailable. Set VISRA_LAKEHOUSE_DIR.'),
+          );
+          return;
+        }
+        const [status, filesRes] = await Promise.all([
+          ctx.lakehouse.getStatus(),
+          ctx.lakehouse.listParquetFiles(),
+        ]);
+        if (!filesRes.ok) {
+          sendJson(res, statusForRefusal(filesRes.error.code), filesRes);
+          return;
+        }
+        sendJson(res, 200, { ok: true, value: { status, files: filesRes.value } });
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/v1/lakehouse/export-dataset') {
+        if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
+          sendJson(res, 403, err('FORBIDDEN', 'admin or visra_operator role required for lakehouse export'));
+          return;
+        }
+        if (!ctx.lakehouse || !(await ctx.lakehouse.isAvailable()) || !ctx.pipelines) {
+          sendJson(
+            res,
+            503,
+            err('MISSING_POLICY', 'Lakehouse is not configured or @duckdb/node-api is unavailable. Set VISRA_LAKEHOUSE_DIR.'),
+          );
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const datasetName = typeof body['datasetName'] === 'string' ? body['datasetName'].trim() : '';
+        if (!datasetName) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'datasetName is required'));
+          return;
+        }
+        const defaultFileName = `${datasetName.toLowerCase().replace(/[^a-z0-9._-]+/g, '_')}.parquet`;
+        const fileName =
+          typeof body['fileName'] === 'string' && body['fileName'].trim()
+            ? body['fileName'].trim()
+            : defaultFileName;
+        const rowsRes = await ctx.pipelines.exportDatasetRows({
+          datasetName,
+          token,
+          ...(typeof body['maxRows'] === 'number' ? { maxRows: body['maxRows'] } : {}),
+        });
+        if (!rowsRes.ok) {
+          sendJson(res, statusForRefusal(rowsRes.error.code), rowsRes);
+          return;
+        }
+        const exported = await ctx.lakehouse.exportRowsToParquet({
+          fileName,
+          headers: rowsRes.value.schema,
+          rows: rowsRes.value.rows,
+        });
+        sendJson(res, exported.ok ? 201 : statusForRefusal(exported.error.code), exported);
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/v1/lakehouse/query') {
+        if (!token.roles.includes('admin') && !token.roles.includes('visra_operator')) {
+          sendJson(res, 403, err('FORBIDDEN', 'admin or visra_operator role required for lakehouse queries'));
+          return;
+        }
+        if (!ctx.lakehouse || !(await ctx.lakehouse.isAvailable())) {
+          sendJson(
+            res,
+            503,
+            err('MISSING_POLICY', 'Lakehouse is not configured or @duckdb/node-api is unavailable. Set VISRA_LAKEHOUSE_DIR.'),
+          );
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body) {
+          sendJson(res, 400, err('INVALID_PARAMS', 'Request body must be a JSON object'));
+          return;
+        }
+        const sql = typeof body['sql'] === 'string' ? body['sql'] : '';
+        const queryRes = await ctx.lakehouse.runQuery({
+          sql,
+          ...(typeof body['limit'] === 'number' ? { limit: body['limit'] } : {}),
+        });
+        sendJson(res, queryRes.ok ? 200 : statusForRefusal(queryRes.error.code), queryRes);
+        return;
+      }
+
       // Stage 4: POST /api/v1/aip/ask
       if (method === 'POST' && url.pathname === '/api/v1/aip/ask') {
         if (!ctx.aip) {
@@ -1333,6 +1435,14 @@ async function createRuntimeFromEnv(): Promise<{
     console.error(`Startup aborted (fail-closed): ${oidcCfgRes.error.code}: ${oidcCfgRes.error.message}`);
     process.exit(1);
   }
+  const lakehouseDirRes = resolveLakehouseDirFromEnv(process.env);
+  if (!lakehouseDirRes.ok) {
+    console.error(`Startup aborted (fail-closed): ${lakehouseDirRes.error.code}: ${lakehouseDirRes.error.message}`);
+    process.exit(1);
+  }
+  const lakehouse = lakehouseDirRes.value
+    ? new DuckDbLakehouse({ rootDir: lakehouseDirRes.value })
+    : undefined;
   const oidcVerifier = oidcCfgRes.value ? new OidcJwtVerifier(oidcCfgRes.value) : undefined;
   const s3Config = s3CfgRes.value;
   const aip = aipCfgRes.value
@@ -1364,6 +1474,7 @@ async function createRuntimeFromEnv(): Promise<{
     approvals,
     graph,
     pipelines,
+    ...(lakehouse ? { lakehouse } : {}),
     views,
     cluster,
     jobQueue,
@@ -1418,7 +1529,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '1.0.0' },
+            serverInfo: { name: 'visra', version: '1.1.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',
@@ -1757,7 +1868,7 @@ if (isDirectExecution()) {
           `${role}-${os.hostname()}-${randomUUID().slice(0, 8)}`;
         const sendHeartbeat = () => {
           ctx.cluster
-            ?.heartbeat({ nodeId, role, version: '1.0.0' })
+            ?.heartbeat({ nodeId, role, version: '1.1.0' })
             .catch((e) => console.error('heartbeat error:', e));
         };
         sendHeartbeat();

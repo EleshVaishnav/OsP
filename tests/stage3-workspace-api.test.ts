@@ -203,7 +203,7 @@ test(
       const schemaJson = (await schemaRes.json()) as {
         value: { version: string; actor: { actorId: string }; objectTypes: { typeName: string }[]; actionTypes: { actionName: string }[] };
       };
-      assert.equal(schemaJson.value.version, '1.0.0');
+      assert.equal(schemaJson.value.version, '1.1.0');
       assert.equal(schemaJson.value.actor.actorId, 'user:eu-ops');
       assert.equal(schemaJson.value.objectTypes[0]?.typeName, 'Order');
       assert.equal(schemaJson.value.actionTypes[0]?.actionName, 'markShipped');

@@ -151,7 +151,7 @@ test('OidcJwtVerifier verifies RS256 JWKS tokens, rejects alg confusion / bad is
     const schemaBody = (await schemaRes.json()) as {
       value: { version: string; actor: { actorId: string }; features: { oidc: boolean } };
     };
-    assert.equal(schemaBody.value.version, '1.0.0');
+    assert.equal(schemaBody.value.version, '1.1.0');
     assert.equal(schemaBody.value.actor.actorId, 'oidc:alice@example.com');
     assert.equal(schemaBody.value.features.oidc, true);
   } finally {

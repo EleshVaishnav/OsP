@@ -1093,6 +1093,44 @@ export class PgPipelineEngine {
     return ok({ schema: ds.schema_json, rows: rowsRes.rows, totalRows: ds.row_count });
   }
 
+  public async exportDatasetRows(args: {
+    readonly datasetName: string;
+    readonly token: DelegatedToken | undefined;
+    readonly maxRows?: number;
+  }): Promise<Result<{ readonly schema: readonly string[]; readonly rows: readonly Readonly<Record<string, JsonValue>>[]; readonly totalRows: number }>> {
+    if (!args.token) return err('UNAUTHORIZED', 'Missing principal token (fail-closed)');
+    const safeLimit = args.maxRows ?? MAX_DATASET_ROWS;
+    if (!Number.isInteger(safeLimit) || safeLimit < 1 || safeLimit > MAX_DATASET_ROWS) {
+      return err('QUERY_LIMIT_EXCEEDED', `maxRows must be an integer between 1 and ${MAX_DATASET_ROWS}`);
+    }
+    const dsRes = await this.readOnlyPool.query<{
+      backing_table: string;
+      schema_json: readonly string[];
+      row_count: number;
+      visibility_markings: Readonly<Record<string, JsonValue>>;
+    }>(
+      `SELECT "backing_table", "schema_json", "row_count", "visibility_markings" FROM "visra_datasets" WHERE "name" = $1 LIMIT 1`,
+      [args.datasetName],
+    );
+    const ds = dsRes.rows[0];
+    if (!ds || !this.canSeeMarkings(args.token, ds.visibility_markings)) {
+      return err('TARGET_NOT_FOUND', `Dataset "${args.datasetName}" not found`);
+    }
+    if (!isValidIdentifier(ds.backing_table)) {
+      return err('INVALID_IDENTIFIER', `Invalid backing table "${ds.backing_table}"`);
+    }
+    for (const col of ds.schema_json) {
+      if (!isValidIdentifier(col)) {
+        return err('INVALID_IDENTIFIER', `Invalid column "${col}" in dataset "${args.datasetName}"`);
+      }
+    }
+    const rowsRes = await this.readOnlyPool.query<Readonly<Record<string, JsonValue>>>(
+      `SELECT * FROM "${ds.backing_table}" LIMIT $1`,
+      [safeLimit],
+    );
+    return ok({ schema: ds.schema_json, rows: rowsRes.rows, totalRows: ds.row_count });
+  }
+
   public async aggregateDataset(args: {
     readonly datasetName: string;
     readonly groupByColumn: string;
