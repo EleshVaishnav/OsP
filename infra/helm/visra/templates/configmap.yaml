@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "visra.fullname" . }}-config
+  labels:
+    {{- include "visra.labels" . | nindent 4 }}
+data:
+  VISRA_MODE: {{ .Values.config.mode | quote }}
+  VISRA_PORT: {{ .Values.config.port | quote }}
+  VISRA_CONTRACT_MODULE: {{ .Values.config.contractModule | quote }}
+  VISRA_CONNECTOR_ALLOWED_ORIGINS: {{ .Values.config.connectorAllowedOrigins | quote }}
+  VISRA_RECONCILER_INTERVAL_MS: {{ .Values.config.reconcilerIntervalMs | quote }}
+  VISRA_WORKER_POLL_MS: {{ .Values.config.workerPollMs | quote }}
+  VISRA_WORKER_LEASE_SECONDS: {{ .Values.config.workerLeaseSeconds | quote }}
+  VISRA_LEADER_LEASE_SECONDS: {{ .Values.config.leaderLeaseSeconds | quote }}
+  VISRA_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  VISRA_AIP_PROVIDER: {{ .Values.config.aip.provider | quote }}
+  VISRA_AIP_MODEL: {{ .Values.config.aip.model | quote }}
+  VISRA_AIP_BASE_URL: {{ .Values.config.aip.baseUrl | quote }}
+  VISRA_AIP_ALLOWED_ORIGINS: {{ .Values.config.aip.allowedOrigins | quote }}

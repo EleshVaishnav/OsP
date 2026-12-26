@@ -14,6 +14,7 @@ const SRC = path.join(ROOT, 'src');
 
 const ALLOWED_IMPORTS = {
   contract: new Set([]),
+  observability: new Set([]),
   policy: new Set(['contract']),
   taint: new Set(['contract']),
   staging: new Set(['contract', 'taint', 'policy']),
@@ -36,6 +37,7 @@ const ALLOWED_IMPORTS = {
     'query',
     'ledger',
     'cluster',
+    'observability',
     'ontology',
     'pipelines',
     'views',

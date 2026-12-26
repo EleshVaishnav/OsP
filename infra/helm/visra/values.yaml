@@ -1,0 +1,144 @@
+# Visra Helm values — zero default secrets/passwords.
+# Pre-create the Kubernetes Secret named by `existingSecret` before installing.
+
+image:
+  repository: ghcr.io/eleshvaishnav/visra
+  tag: "0.8.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+  annotations: {}
+  name: ""
+
+existingSecret:
+  name: visra-secrets
+  databaseUrlKey: DATABASE_URL
+  databaseReadOnlyUrlKey: DATABASE_READONLY_URL
+  tokenSigningKeyKey: VISRA_TOKEN_SIGNING_KEY
+  # Optional keys (mounted when enabled below)
+  readReplicaUrlsEnabled: false
+  readReplicaUrlsKey: DATABASE_READ_REPLICA_URLS
+  metricsTokenEnabled: false
+  metricsTokenKey: VISRA_METRICS_TOKEN
+  aipApiKeyEnabled: false
+  aipApiKeyKey: VISRA_AIP_API_KEY
+
+config:
+  mode: production
+  port: 8080
+  contractModule: /app/domain/bundle.mjs
+  connectorAllowedOrigins: ""
+  reconcilerIntervalMs: 5000
+  workerPollMs: 1000
+  workerLeaseSeconds: 60
+  leaderLeaseSeconds: 30
+  logLevel: info
+  aip:
+    provider: ""
+    model: ""
+    baseUrl: ""
+    allowedOrigins: ""
+
+# Mount your compiled domain bundle (e.g., ConfigMap, CSI, or custom image).
+bundleVolume:
+  enabled: false
+  configMapName: visra-domain-bundle
+  mountPath: /app/domain
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+api:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+worker:
+  enabled: true
+  replicaCount: 2
+  terminationGracePeriodSeconds: 60
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+reconciler:
+  enabled: true
+  # Safe to run >= 2 replicas: leader election uses visra_leader_leases fencing tokens.
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+autoscaling:
+  api:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+  worker:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 75
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+networkPolicy:
+  enabled: false
+  # Allow Postgres egress on 5432 and optional HTTPS egress (443) for external HTTP/AIP adapters.
+  postgresPort: 5432
+  allowHttpsEgress: true
+  ingressFromNamespaces: []
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}

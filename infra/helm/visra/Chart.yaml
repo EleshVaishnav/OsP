@@ -1,0 +1,15 @@
+apiVersion: v2
+name: visra
+description: Open-source Foundry + AIP platform on PostgreSQL 17 (API, worker, and leader-elected reconciler).
+type: application
+version: 0.8.0
+appVersion: "0.8.0"
+keywords:
+  - ontology
+  - foundry
+  - aip
+  - postgresql
+  - ai-agents
+home: https://github.com/EleshVaishnav/Visra
+sources:
+  - https://github.com/EleshVaishnav/Visra

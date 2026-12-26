@@ -1,0 +1,14 @@
+Visra {{ .Chart.AppVersion }} has been rendered.
+
+Required before starting pods:
+1. Apply migrations 001..006.sql to PostgreSQL 17 with distinct `visra` (write) and `visra_ro` (SELECT-only) roles.
+2. Create the Secret referenced by `existingSecret.name` ({{ .Values.existingSecret.name }}) containing:
+   - {{ .Values.existingSecret.databaseUrlKey }}
+   - {{ .Values.existingSecret.databaseReadOnlyUrlKey }}
+   - {{ .Values.existingSecret.tokenSigningKeyKey }} (32+ random bytes)
+3. Provide a compiled domain bundle at {{ .Values.config.contractModule }} (mount via `bundleVolume.enabled=true` or bake into your image).
+
+Verify probes and workspace:
+  kubectl port-forward svc/{{ include "visra.fullname" . }} 8080:{{ .Values.service.port }}
+  curl http://127.0.0.1:8080/healthz
+  curl http://127.0.0.1:8080/readyz

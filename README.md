@@ -78,6 +78,7 @@ Every tab runs under strict CSP (`default-src 'self'; script-src 'self'; style-s
 - **Hardening & Live Gemini Verification (`v0.5.0`):** Fixed live Gemini `model_output` step parsing, full 4-migration `docker-compose.yml` with automatic `visra_ro` role bootstrap, Node 24-native CI (`checkout@v7` / `setup-node@v7`), screenshots, and quickstart guide.
 - **Onboarding & Foundry Polish (`v0.6.0`):** `visra --role=cli init <dir>` scaffolder, read-only **`postgres` source connector** (blocks internal `visra_*` tables), persistent **Saved Views** (`explorer` & `analytics`), **clickable BFS graph nodes** to pivot across linked objects, CI **`docker build` + `docker compose config`** verification, and ready-to-post launch kit.
 - **Cluster Layer 1 — Horizontal Scale Core (`v0.7.0`):** Multi-node runtime on PostgreSQL 17 ([`CLOUD_ROADMAP.md`](CLOUD_ROADMAP.md)): monotonic fencing-token leader election (`visra_leader_leases`), node heartbeat registry (`visra_cluster_nodes`), `FOR UPDATE SKIP LOCKED` job queue with retries/backoff/DLQ (`visra_job_queue`), optional read-replica round-robin routing (`DATABASE_READ_REPLICA_URLS`), `--role=worker` mode, Kubernetes `/healthz` + `/readyz` probes, and auth-gated Prometheus `/metrics`.
+- **Cluster Layer 2 — Kubernetes & Observability (`v0.8.0`):** Hardened Helm chart (`infra/helm/visra/`) separating `api`, `worker`, and leader-elected `reconciler` Deployments (non-root `runAsUser: 1000`, `readOnlyRootFilesystem: true`, `drop: ["ALL"]`, HPA, PDB, split egress/API-ingress `NetworkPolicy`, optional `ServiceMonitor`), zero-dep W3C `traceparent` propagation + secret-redacting structured JSON logs (`src/observability/index.ts`), and CI `helm lint --strict` + `kubeconform` validation.
 
 ---
 
@@ -129,7 +130,7 @@ npm test                                      # Boundary checks + strict tsc + f
 |---|---|
 | [`docs/quickstart.md`](docs/quickstart.md) | PostgreSQL 17 setup, `VISRA_CONTRACT_MODULE` guide, `docker compose`, and AIP env vars |
 | [`docs/launch-kit.md`](docs/launch-kit.md) | Ready-to-post Show HN, Reddit, and X drafts |
-| [`ROADMAP.md`](ROADMAP.md) | Release history (`v0.1.0` → `v0.7.0`) |
+| [`ROADMAP.md`](ROADMAP.md) | Release history (`v0.1.0` → `v0.8.0`) |
 | [`CLOUD_ROADMAP.md`](CLOUD_ROADMAP.md) | Distributed cluster & multi-cloud stack roadmap (Layers 1–4) |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 6-layer architecture, ledger state machine, invariants `I1`–`I8`, and non-goals |
 | [`SECURITY.md`](SECURITY.md) | Threat model, fail-closed guarantees, taint-gate boundary, and security non-goals |

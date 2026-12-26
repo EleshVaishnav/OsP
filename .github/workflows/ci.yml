@@ -98,3 +98,41 @@ jobs:
         run: |
           docker build -t visra:ci .
           docker run --rm visra:ci node dist/src/main.js --role=cli help
+
+  kubernetes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v5.1.0
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz | tar -xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Lint Helm chart (default & all optional features enabled)
+        run: |
+          helm lint infra/helm/visra --strict
+          helm lint infra/helm/visra --strict \
+            --set autoscaling.api.enabled=true \
+            --set autoscaling.worker.enabled=true \
+            --set pdb.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set serviceMonitor.enabled=true \
+            --set bundleVolume.enabled=true \
+            --set existingSecret.readReplicaUrlsEnabled=true \
+            --set existingSecret.metricsTokenEnabled=true \
+            --set existingSecret.aipApiKeyEnabled=true
+
+      - name: Validate rendered Kubernetes manifests with kubeconform
+        run: |
+          helm template visra infra/helm/visra \
+            --set autoscaling.api.enabled=true \
+            --set autoscaling.worker.enabled=true \
+            --set pdb.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set serviceMonitor.enabled=true \
+            --set bundleVolume.enabled=true \
+          | kubeconform -strict -summary -ignore-missing-schemas

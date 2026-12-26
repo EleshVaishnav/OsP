@@ -27,6 +27,13 @@ import { assertStrongSigningKey, signDelegatedToken, verifySignedToken } from '.
 import { buildBoundedAggregateSql, buildBoundedSelectSql, type BoundedSearchRequest } from './query/index.js';
 import { asTxPool, PgLedgerStore, PgRevocationLookup } from './ledger/pg-store.js';
 import {
+  createStructuredLogger,
+  createTraceContext,
+  formatTraceparent,
+  type LogLevel,
+  type StructuredLogger,
+} from './observability/index.js';
+import {
   createHttpMetricsCounter,
   formatPrometheusMetrics,
   PgClusterCoordinator,
@@ -64,6 +71,7 @@ export interface VisraServerContext {
   readonly jobQueue?: PgJobQueue;
   readonly metricsToken?: string;
   readonly metricsCounter?: HttpMetricsCounter;
+  readonly logger?: StructuredLogger;
   readonly readReplicaCount?: number;
   readonly connectorAllowedOrigins?: readonly string[];
   readonly objectTypes: ReadonlyMap<string, ObjectTypeDef>;
@@ -140,10 +148,24 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
   const counter = ctx.metricsCounter ?? createHttpMetricsCounter();
 
   return async (req, res) => {
+    const startMs = Date.now();
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', 'http://localhost');
     const segments = url.pathname.split('/').filter(Boolean);
-    res.once('finish', () => counter.record(res.statusCode));
+    const traceHeader = typeof req.headers['traceparent'] === 'string' ? req.headers['traceparent'] : undefined;
+    const trace = createTraceContext(traceHeader);
+    res.setHeader('traceparent', formatTraceparent(trace));
+    res.setHeader('x-trace-id', trace.traceId);
+    res.once('finish', () => {
+      counter.record(res.statusCode);
+      if (ctx.logger) {
+        ctx.logger.info(
+          'http_request',
+          { method, path: url.pathname, status: res.statusCode, durationMs: Date.now() - startMs },
+          trace,
+        );
+      }
+    });
 
     try {
       // Static Operator Console UI (strict CSP, zero inline scripts/styles).
@@ -185,12 +207,12 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
 
       // Health & Kubernetes liveness/readiness probes (unauthenticated).
       if (method === 'GET' && url.pathname === '/healthz') {
-        sendJson(res, 200, { status: 'ok', service: 'visra', version: '0.7.0' });
+        sendJson(res, 200, { status: 'ok', service: 'visra', version: '0.8.0' });
         return;
       }
       if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/readyz')) {
         const dbOk = ctx.pingHealth ? await ctx.pingHealth() : true;
-        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '0.7.0' });
+        sendJson(res, dbOk ? 200 : 503, { status: dbOk ? 'ok' : 'degraded', service: 'visra', version: '0.8.0' });
         return;
       }
 
@@ -280,7 +302,7 @@ export function createVisraHttpHandler(ctx: VisraServerContext): http.RequestLis
         sendJson(res, 200, {
           ok: true,
           value: {
-            version: '0.7.0',
+            version: '0.8.0',
             actor: {
               actorId: token.actorId,
               roles: token.roles,
@@ -1270,6 +1292,10 @@ async function createRuntimeFromEnv(): Promise<{
     .map((s) => s.trim())
     .filter(Boolean);
   const metricsToken = (process.env['VISRA_METRICS_TOKEN'] ?? '').trim() || undefined;
+  const rawLogLevel = (process.env['VISRA_LOG_LEVEL'] ?? 'info').toLowerCase();
+  const minLevel: LogLevel = rawLogLevel === 'warn' || rawLogLevel === 'error' ? rawLogLevel : 'info';
+  const nodeId = (process.env['VISRA_NODE_ID'] ?? '').trim() || `visra-${os.hostname()}`;
+  const logger = createStructuredLogger({ service: 'visra', nodeId, minLevel });
   const ctx: VisraServerContext = {
     ledger,
     staging,
@@ -1281,6 +1307,7 @@ async function createRuntimeFromEnv(): Promise<{
     jobQueue,
     readReplicaCount: replicaPools.length,
     metricsCounter: createHttpMetricsCounter(),
+    logger,
     ...(metricsToken ? { metricsToken } : {}),
     ...(aip ? { aip } : {}),
     connectorAllowedOrigins,
@@ -1327,7 +1354,7 @@ function startMcpStdio(ctx: VisraServerContext): void {
           id: parsed.id ?? null,
           result: {
             protocolVersion: '2024-11-05',
-            serverInfo: { name: 'visra', version: '0.7.0' },
+            serverInfo: { name: 'visra', version: '0.8.0' },
             capabilities: { tools: {} },
           },
         }) + '\n',
@@ -1666,7 +1693,7 @@ if (isDirectExecution()) {
           `${role}-${os.hostname()}-${randomUUID().slice(0, 8)}`;
         const sendHeartbeat = () => {
           ctx.cluster
-            ?.heartbeat({ nodeId, role, version: '0.7.0' })
+            ?.heartbeat({ nodeId, role, version: '0.8.0' })
             .catch((e) => console.error('heartbeat error:', e));
         };
         sendHeartbeat();
